@@ -71,6 +71,9 @@ public:
 
     void addOrUpdateOplPatch(const OplPatch& p);
     void addOrUpdateCustomPreset(const CustomSynthPreset& p);
+    std::string makeUniqueCustomName(const std::string& baseName) const;
+    std::string makeUniqueOplName(const std::string& baseName) const;
+    bool exportCustomSoundFont(const std::string& sf2Path, std::string& errorMsg) const;
     bool savePresetsToDir(const std::string& dirPath) const;
     bool loadPresetsFromDir(const std::string& dirPath);
 

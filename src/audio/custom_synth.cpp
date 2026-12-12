@@ -90,6 +90,13 @@ void CustomSynth::allNotesOff() {
     }
 }
 
+void CustomSynth::allNotesOffChannel(uint8_t ch) {
+    ch &= 0x0F;
+    for (auto& v : voices_) {
+        if (v.active && v.channel == ch) { v.held = false; v.sustained = false; v.stage = Stage::Release; }
+    }
+}
+
 double CustomSynth::evalOsc(OscWave w, double p, double dt, uint32_t& rng) {
     switch (w) {
         case OscWave::Sine:     return std::sin(kTwoPi * p);

@@ -109,6 +109,18 @@ void OplSynth::allNotesOff() {
     }
 }
 
+void OplSynth::allNotesOffChannel(uint8_t ch) {
+    ch &= 0x0F;
+    for (auto& v : voices_) {
+        if (v.active && v.channel == ch) {
+            v.held = false;
+            v.sustained = false;
+            v.mod.stage = EnvStage::Release;
+            v.car.stage = EnvStage::Release;
+        }
+    }
+}
+
 double OplSynth::multFactor(uint8_t m) {
     static constexpr double kTable[16] = {0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 12, 12, 15, 15};
     return kTable[m & 0x0F];

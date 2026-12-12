@@ -66,8 +66,29 @@ bool StudioApp::initialize() {
     audio_.initialize(48000, 512);
     midiHw_.initialize();
     audio_.instruments().loadPresetsFromDir(paths_.instrumentsDir.string());
-    std::string sfErr;
-    audio_.loadSoundFont((paths_.soundsDir / "FluidR3_GM.sf2").string(), sfErr);
+    {
+        std::vector<std::string> sfDirs = {
+            (paths_.exeDir / "sounds").string(),
+            paths_.soundsDir.string(),
+            (paths_.dataRoot / "sounds").string()
+        };
+        auto sfs = AudioEngine::scanSoundFonts(sfDirs);
+        std::string pickSf = (paths_.soundsDir / "FluidR3_GM.sf2").string();
+        if (!std::filesystem::exists(pickSf) && !sfs.empty()) {
+            // Prefer FluidR3_GM or any GM SoundFont before custom.sf2 on startup
+            pickSf = sfs.front().path;
+            for (const auto& sf : sfs) {
+                std::string lo = sf.name;
+                std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lo.find("fluid") != std::string::npos || lo.find("gm") != std::string::npos) {
+                    pickSf = sf.path;
+                    break;
+                }
+            }
+        }
+        std::string sfErr;
+        audio_.loadSoundFont(pickSf, sfErr);
+    }
 
     auto hw = detectHardwareInfo(paths_.dataRoot.string());
     models_.initialize(paths_.modelsDir.string(), hw);

@@ -1,4 +1,3 @@
-
 #pragma once
 #include "audio/audio_engine.hpp"
 #include "midi/midi_types.hpp"
@@ -11,8 +10,10 @@ class PianoRollEditor {
 public:
     int activeTrackIndex = 0;
     int gridDenominator = 16; // 1, 2, 4, 8, 16, 32
-    float pixelsPerBeat = 72.0f;
+    float pixelsPerBeat = 38.0f;
     float rowHeight = 14.0f;
+    bool fitVertical = true;
+    bool full88Range = false;
     bool followPlayhead = true;
     bool showAllTracks = true;
 

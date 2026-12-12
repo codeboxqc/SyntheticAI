@@ -1,5 +1,7 @@
 
 #include "instruments/instrument_bank.hpp"
+#include "instruments/sf2_writer.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -143,6 +145,44 @@ void InstrumentBank::addOrUpdateCustomPreset(const CustomSynthPreset& p) {
         if (existing.name == p.name) { existing = p; return; }
     }
     userCustomPresets_.push_back(p);
+}
+
+std::string InstrumentBank::makeUniqueCustomName(const std::string& baseName) const {
+    std::string clean = baseName;
+    while (!clean.empty() && (clean.front() == ' ' || clean.front() == '\t')) clean.erase(clean.begin());
+    while (!clean.empty() && (clean.back() == ' ' || clean.back() == '\t')) clean.pop_back();
+    if (clean.empty()) clean = "AI Synth";
+    auto exists = [&](const std::string& cand) {
+        for (const auto& p : userCustomPresets_) if (p.name == cand) return true;
+        return false;
+    };
+    if (!exists(clean)) return clean;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand = clean + " " + std::to_string(n);
+        if (!exists(cand)) return cand;
+    }
+    return clean + " 999";
+}
+
+std::string InstrumentBank::makeUniqueOplName(const std::string& baseName) const {
+    std::string clean = baseName;
+    while (!clean.empty() && (clean.front() == ' ' || clean.front() == '\t')) clean.erase(clean.begin());
+    while (!clean.empty() && (clean.back() == ' ' || clean.back() == '\t')) clean.pop_back();
+    if (clean.empty()) clean = "OPL AI Patch";
+    auto exists = [&](const std::string& cand) {
+        for (const auto& p : userOplPatches_) if (p.name == cand) return true;
+        return false;
+    };
+    if (!exists(clean)) return clean;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand = clean + " " + std::to_string(n);
+        if (!exists(cand)) return cand;
+    }
+    return clean + " 999";
+}
+
+bool InstrumentBank::exportCustomSoundFont(const std::string& sf2Path, std::string& errorMsg) const {
+    return Sf2Writer::writeCustomBankSf2(*this, sf2Path, errorMsg);
 }
 
 static json oplOpToJson(const OplOperator& o) {

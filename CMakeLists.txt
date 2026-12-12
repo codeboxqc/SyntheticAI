@@ -214,6 +214,7 @@ add_library(studio_core STATIC
     src/midi/midi_sequencer.cpp
     src/midi/midi_hardware.cpp
     src/instruments/instrument_bank.cpp
+    src/instruments/sf2_writer.cpp
     src/audio/opl_synth.cpp
     src/audio/custom_synth.cpp
     src/effects/audio_effects.cpp

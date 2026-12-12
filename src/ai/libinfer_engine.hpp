@@ -53,7 +53,9 @@ public:
 
     // Synchronous generation (call from worker thread, NEVER audio or UI thread)
     InferResult generateSync(const std::string& systemPrompt, const std::string& userPrompt,
-                             const std::function<void(const std::string&)>& onToken = nullptr);
+                             const std::function<void(const std::string&)>& onToken = nullptr,
+                             bool enforceJsonGrammar = false,
+                             int maxTokensOverride = -1);
 
     // Asynchronous generation for UI responsiveness
     bool generateAsync(const std::string& systemPrompt, const std::string& userPrompt,

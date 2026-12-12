@@ -7,6 +7,21 @@
 
 namespace studio {
 
+struct LiveJamPlan {
+    std::string style = "Classical Allegro (Mozart / Beethoven)";
+    double bpm = 132.0;
+    int keyRootPc = 2; // D
+    std::string scale = "major";
+    std::string chordProgression = "I - V - vi - IV";
+    std::string inst1Name = "Acoustic Grand Piano";
+    uint8_t inst1Program = 0;
+    bool inst1IsDrums = false;
+    std::string inst2Name = "Orchestral Drums";
+    uint8_t inst2Program = 0;
+    bool inst2IsDrums = true;
+    bool plannedByLlm = false;
+};
+
 struct CompositionRequest {
     std::string prompt = "Create an emotional anime piano soundtrack.";
     std::string genre = "Anime OST";
@@ -79,7 +94,17 @@ public:
     static bool composeSong(LibInferEngine& ai, const CompositionRequest& req,
                             MidiSong& outSong, std::string& statusMsg, bool& usedLocalLlm);
 
-    // Live continuous improvisation phrase generator (for Menu 12: Live AI Jam)
+    // Autonomous AI Live Jam Director: infers style, BPM, key, scale, and 2 instruments from prompt alone
+    static LiveJamPlan planLiveJamFromPrompt(LibInferEngine& ai, const std::string& prompt, bool allowLlm);
+
+    // Live 2-instrument continuous improvisation phrase generator (Menu 12: Live AI Jam)
+    static bool composeLiveJamDuoPhrase(LibInferEngine& ai, const LiveJamPlan& plan,
+                                        const std::string& prompt, float soloComplexity,
+                                        uint32_t phraseIndex, bool useLocalLlm,
+                                        MidiSong& outPhrase, std::string& statusMsg,
+                                        int barsOverride = 8);
+
+    // Legacy Live continuous improvisation phrase generator (retained for compatibility)
     static bool composeLiveJamPhrase(LibInferEngine& ai, const CompositionRequest& req,
                                      uint32_t phraseIndex, bool useLocalLlm,
                                      MidiSong& outPhrase, std::string& statusMsg);

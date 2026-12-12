@@ -76,12 +76,15 @@ void AudioEngine::shutdown() {
         SDL_DestroyAudioStream(stream_);
         stream_ = nullptr;
     }
+    {
+        std::lock_guard<std::mutex> flk(fluidMtx_);
 #ifdef STUDIO_HAS_FLUIDSYNTH
-    if (fluidSynth_) { delete_fluid_synth(fluidSynth_); fluidSynth_ = nullptr; }
-    if (fluidSettings_) { delete_fluid_settings(fluidSettings_); fluidSettings_ = nullptr; }
-    fluidSfId_ = -1;
+        if (fluidSynth_) { delete_fluid_synth(fluidSynth_); fluidSynth_ = nullptr; }
+        if (fluidSettings_) { delete_fluid_settings(fluidSettings_); fluidSettings_ = nullptr; }
+        fluidSfId_ = -1;
 #endif
-    soundFontLoaded_ = false;
+        soundFontLoaded_.store(false, std::memory_order_release);
+    }
 }
 
 bool AudioEngine::reconfigure(int sampleRate, int bufferFrames, SDL_AudioDeviceID deviceId) {
@@ -119,21 +122,73 @@ bool AudioEngine::loadSoundFont(const std::string& sf2Path, std::string& errorMs
         return false;
     }
 #ifdef STUDIO_HAS_FLUIDSYNTH
+    std::lock_guard<std::mutex> flk(fluidMtx_);
     if (!fluidSynth_) { errorMsg = "FluidSynth not initialized."; return false; }
+    if (fluidSfId_ >= 0) {
+        fluid_synth_all_notes_off(fluidSynth_, -1);
+        fluid_synth_sfunload(fluidSynth_, fluidSfId_, 0);
+        fluidSfId_ = -1;
+        soundFontLoaded_.store(false, std::memory_order_release);
+    }
     int id = fluid_synth_sfload(fluidSynth_, sf2Path.c_str(), 1);
     if (id == FLUID_FAILED) {
         errorMsg = "FluidSynth failed to load SoundFont: " + sf2Path;
         return false;
     }
     fluidSfId_ = id;
-    soundFontLoaded_ = true;
     soundFontPath_ = sf2Path;
+    soundFontLoaded_.store(true, std::memory_order_release);
     return true;
 #else
     errorMsg = "Compiled without FluidSynth; using built-in CustomSynth & OPL3 engines.";
     soundFontPath_ = sf2Path;
     return false;
 #endif
+}
+
+std::vector<SoundFontFileInfo> AudioEngine::scanSoundFonts(const std::vector<std::string>& searchDirs) {
+    namespace fs = std::filesystem;
+    std::vector<SoundFontFileInfo> out;
+    std::vector<std::string> seenCanon;
+    std::error_code ec;
+    for (const auto& dir : searchDirs) {
+        if (dir.empty() || !fs::exists(dir, ec) || !fs::is_directory(dir, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext != ".sf2" && ext != ".sf3") continue;
+            fs::path canon = fs::weakly_canonical(entry.path(), ec);
+            std::string key = ec ? entry.path().string() : canon.string();
+            if (std::find(seenCanon.begin(), seenCanon.end(), key) != seenCanon.end()) continue;
+            seenCanon.push_back(key);
+            out.push_back({entry.path().filename().string(), key, entry.file_size(ec)});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const SoundFontFileInfo& a, const SoundFontFileInfo& b) {
+        return a.name < b.name;
+    });
+    return out;
+}
+
+std::vector<Sf2PresetInfo> AudioEngine::listLoadedSoundFontPresets() const {
+    std::vector<Sf2PresetInfo> presets;
+#ifdef STUDIO_HAS_FLUIDSYNTH
+    std::lock_guard<std::mutex> flk(fluidMtx_);
+    if (!fluidSynth_ || fluidSfId_ < 0) return presets;
+    fluid_sfont_t* sf = fluid_synth_get_sfont_by_id(fluidSynth_, fluidSfId_);
+    if (!sf) return presets;
+    fluid_sfont_iteration_start(sf);
+    while (fluid_preset_t* pr = fluid_sfont_iteration_next(sf)) {
+        const char* nm = fluid_preset_get_name(pr);
+        presets.push_back({fluid_preset_get_banknum(pr), fluid_preset_get_num(pr), nm ? nm : "Preset"});
+    }
+    std::sort(presets.begin(), presets.end(), [](const Sf2PresetInfo& a, const Sf2PresetInfo& b) {
+        if (a.bank != b.bank) return a.bank < b.bank;
+        return a.program < b.program;
+    });
+#endif
+    return presets;
 }
 
 void AudioEngine::sendNoteOn(SynthEngineType engine, uint8_t ch, uint8_t pitch, uint8_t velocity) {
@@ -165,6 +220,20 @@ void AudioEngine::sendAllNotesOff() {
     AudioCommand c; c.kind = AudioCommand::Kind::AllNotesOff;
     cmdQueue_.push(c);
 }
+void AudioEngine::sendChannelNotesOff(SynthEngineType engine, uint8_t ch) {
+    AudioCommand c; c.kind = AudioCommand::Kind::ChannelAllNotesOff;
+    c.engine = engine; c.channel = ch & 0x0F;
+    cmdQueue_.push(c);
+}
+void AudioEngine::sendPanic() {
+    AudioCommand c; c.kind = AudioCommand::Kind::Panic;
+    cmdQueue_.push(c);
+}
+void AudioEngine::clearChannelOverride(uint8_t ch) {
+    AudioCommand c; c.kind = AudioCommand::Kind::ClearOverride;
+    c.channel = ch & 0x0F;
+    cmdQueue_.push(c);
+}
 void AudioEngine::previewOplPatch(uint8_t ch, const OplPatch& patch) {
     {
         std::lock_guard<std::mutex> lk(overrideMtx_);
@@ -187,13 +256,14 @@ void AudioEngine::previewCustomPreset(uint8_t ch, const CustomSynthPreset& prese
 void AudioEngine::dispatchEvent(SynthEngineType eng, uint8_t ch, ScheduledEvent::Type type,
                                 uint8_t d1, uint8_t d2, int16_t bend) {
     // If FluidSynth requested but no SF2 is loaded, transparently route to CustomSynth (or OPL for drums)
-    if (eng == SynthEngineType::FluidSynth && !soundFontLoaded_) {
+    if (eng == SynthEngineType::FluidSynth && !soundFontLoaded_.load(std::memory_order_acquire)) {
         eng = (ch == 9) ? SynthEngineType::AdLibOPL : SynthEngineType::CustomSynth;
     }
 
     if (eng == SynthEngineType::FluidSynth) {
 #ifdef STUDIO_HAS_FLUIDSYNTH
-        if (fluidSynth_) {
+        std::unique_lock<std::mutex> flk(fluidMtx_, std::try_to_lock);
+        if (flk.owns_lock() && fluidSynth_) {
             switch (type) {
                 case ScheduledEvent::Type::NoteOn:        fluid_synth_noteon(fluidSynth_, ch, d1, d2); break;
                 case ScheduledEvent::Type::NoteOff:       fluid_synth_noteoff(fluidSynth_, ch, d1); break;
@@ -281,17 +351,51 @@ void AudioEngine::processAudioBlock(int frames) {
             }
             case AudioCommand::Kind::ClearOverride:
                 opl_.clearChannelOverride(cmd.channel); custom_.clearChannelOverride(cmd.channel); break;
+            case AudioCommand::Kind::ChannelAllNotesOff: {
+                uint8_t ch = cmd.channel & 0x0F;
+                if (cmd.engine == SynthEngineType::AdLibOPL) {
+                    opl_.allNotesOffChannel(ch);
+                } else if (cmd.engine == SynthEngineType::CustomSynth) {
+                    custom_.allNotesOffChannel(ch);
+                } else {
+#ifdef STUDIO_HAS_FLUIDSYNTH
+                    std::unique_lock<std::mutex> flk(fluidMtx_, std::try_to_lock);
+                    if (flk.owns_lock() && fluidSynth_) fluid_synth_all_notes_off(fluidSynth_, ch);
+#endif
+                    if (!soundFontLoaded_.load(std::memory_order_acquire)) {
+                        if (ch == 9) opl_.allNotesOffChannel(ch);
+                        else custom_.allNotesOffChannel(ch);
+                    }
+                }
+                break;
+            }
             case AudioCommand::Kind::AllNotesOff:
+                // Soft voice release ONLY — preserve reverb/delay/chorus tails so live FX never pop or drop!
+                opl_.allNotesOff(); custom_.allNotesOff();
+                for (uint8_t c = 0; c < 16; ++c) {
+                    opl_.setChannelSustain(c, false); custom_.setChannelSustain(c, false);
+                    opl_.setChannelPitchBend(c, 0); custom_.setChannelPitchBend(c, 0);
+                }
+#ifdef STUDIO_HAS_FLUIDSYNTH
+                {
+                    std::unique_lock<std::mutex> flk(fluidMtx_, std::try_to_lock);
+                    if (flk.owns_lock() && fluidSynth_) fluid_synth_all_notes_off(fluidSynth_, -1);
+                }
+#endif
+                break;
+            case AudioCommand::Kind::Panic:
                 opl_.allNotesOff(); custom_.allNotesOff();
                 effects_.clearBuffers();
-                // Restore default channel volume/sustain/pitchbend so a previous MIDI fade-out can never mute live piano
                 for (uint8_t c = 0; c < 16; ++c) {
                     opl_.setChannelVolume(c, 1.0f); custom_.setChannelVolume(c, 1.0f);
                     opl_.setChannelSustain(c, false); custom_.setChannelSustain(c, false);
                     opl_.setChannelPitchBend(c, 0); custom_.setChannelPitchBend(c, 0);
                 }
 #ifdef STUDIO_HAS_FLUIDSYNTH
-                if (fluidSynth_) fluid_synth_all_notes_off(fluidSynth_, -1);
+                {
+                    std::unique_lock<std::mutex> flk(fluidMtx_, std::try_to_lock);
+                    if (flk.owns_lock() && fluidSynth_) fluid_synth_all_sounds_off(fluidSynth_, -1);
+                }
 #endif
                 break;
         }
@@ -332,11 +436,14 @@ void AudioEngine::processAudioBlock(int frames) {
             });
 
 #ifdef STUDIO_HAS_FLUIDSYNTH
-        if (fluidSynth_ && soundFontLoaded_) {
-            fluid_synth_write_float(fluidSynth_, slice, fluidL_.data(), 0, 1, fluidR_.data(), 0, 1);
-            for (int i = 0; i < slice; ++i) {
-                bufL_[offset + i] += fluidL_[i];
-                bufR_[offset + i] += fluidR_[i];
+        if (soundFontLoaded_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> flk(fluidMtx_, std::try_to_lock);
+            if (flk.owns_lock() && fluidSynth_) {
+                fluid_synth_write_float(fluidSynth_, slice, fluidL_.data(), 0, 1, fluidR_.data(), 0, 1);
+                for (int i = 0; i < slice; ++i) {
+                    bufL_[offset + i] += fluidL_[i];
+                    bufR_[offset + i] += fluidR_[i];
+                }
             }
         }
 #endif

@@ -23,7 +23,8 @@ namespace studio {
 struct AudioCommand {
     enum class Kind : uint8_t {
         NoteOn, NoteOff, ProgramChange, ControlChange, PitchBend,
-        AllNotesOff, SetOplOverride, SetCustomOverride, ClearOverride
+        AllNotesOff, ChannelAllNotesOff, Panic,
+        SetOplOverride, SetCustomOverride, ClearOverride
     };
     Kind kind = Kind::NoteOn;
     SynthEngineType engine = SynthEngineType::FluidSynth;
@@ -37,6 +38,18 @@ static_assert(std::is_trivially_copyable_v<AudioCommand>, "AudioCommand must be 
 struct AudioOutputDeviceInfo {
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     std::string name;
+};
+
+struct Sf2PresetInfo {
+    int bank = 0;
+    int program = 0;
+    std::string name;
+};
+
+struct SoundFontFileInfo {
+    std::string name;
+    std::string path;
+    uint64_t sizeBytes = 0;
 };
 
 class AudioEngine {
@@ -58,8 +71,10 @@ public:
     std::string lastError() const { return lastError_; }
 
     bool loadSoundFont(const std::string& sf2Path, std::string& errorMsg);
-    bool hasSoundFont() const { return soundFontLoaded_; }
+    bool hasSoundFont() const { return soundFontLoaded_.load(std::memory_order_acquire); }
     const std::string& soundFontPath() const { return soundFontPath_; }
+    static std::vector<SoundFontFileInfo> scanSoundFonts(const std::vector<std::string>& searchDirs);
+    std::vector<Sf2PresetInfo> listLoadedSoundFontPresets() const;
 
     // Real-time safe UI commands (zero heap allocation)
     void sendNoteOn(SynthEngineType engine, uint8_t ch, uint8_t pitch, uint8_t velocity);
@@ -68,6 +83,9 @@ public:
     void sendControlChange(SynthEngineType engine, uint8_t ch, uint8_t cc, uint8_t val);
     void sendPitchBend(SynthEngineType engine, uint8_t ch, int16_t bend);
     void sendAllNotesOff();
+    void sendChannelNotesOff(SynthEngineType engine, uint8_t ch);
+    void sendPanic();
+    void clearChannelOverride(uint8_t ch);
     void previewOplPatch(uint8_t ch, const OplPatch& patch);
     void previewCustomPreset(uint8_t ch, const CustomSynthPreset& preset);
 
@@ -137,8 +155,9 @@ private:
     std::atomic<double> lastCallbackUs_{0.0};
     std::atomic<uint64_t> callbackCount_{0};
 
-    bool soundFontLoaded_ = false;
+    std::atomic<bool> soundFontLoaded_{false};
     std::string soundFontPath_;
+    mutable std::mutex fluidMtx_;
 #ifdef STUDIO_HAS_FLUIDSYNTH
     fluid_settings_t* fluidSettings_ = nullptr;
     fluid_synth_t* fluidSynth_ = nullptr;

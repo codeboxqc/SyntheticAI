@@ -234,8 +234,10 @@ void StudioUI::initialize(AudioEngine& audio, ModelManager& models, LibInferEngi
     audioDevices_ = audio.listPlaybackDevices();
     std::snprintf(inferCliBuf_, sizeof(inferCliBuf_), "%s", paths_.inferCliPath.c_str());
     std::snprintf(filePathBuf_, sizeof(filePathBuf_), "%s", (paths_.exportsDir / "composition.mid").string().c_str());
-    std::snprintf(sf2PathBuf_, sizeof(sf2PathBuf_), "%s", (paths_.soundsDir / "FluidR3_GM.sf2").string().c_str());
+    std::snprintf(sf2PathBuf_, sizeof(sf2PathBuf_), "%s",
+                  (audio.hasSoundFont() ? audio.soundFontPath() : (paths_.soundsDir / "FluidR3_GM.sf2").string()).c_str());
     std::snprintf(projPathBuf_, sizeof(projPathBuf_), "%s", (paths_.projectsDir / "my_song.aimidi.json").string().c_str());
+    rescanSoundFonts(audio);
 
     labOpl_ = audio.instruments().getGmOplPatch(4);
     labSynth_ = audio.instruments().getGmCustomPreset(4);
@@ -250,18 +252,8 @@ void StudioUI::initialize(AudioEngine& audio, ModelManager& models, LibInferEngi
     syncSongToAudio(audio, project.song);
     trainer.prepareFromSong(project.song);
 
-    // Default Live AI Jam settings (Jazz Quartet — 8-bar continuous phrases)
-    liveJamReq_.genre = "Jazz";
-    liveJamReq_.mood = "Emotional";
-    liveJamReq_.bpm = 112.0;
-    liveJamReq_.keyRootPc = 5; // F
-    liveJamReq_.scale = "dorian";
-    liveJamReq_.durationBars = 8;
-    liveJamReq_.numInstruments = 5;
-    liveJamReq_.chordProgression = "ii7 - V7 - Imaj7 - vi7";
-    liveJamReq_.includeBassline = true;
-    liveJamReq_.includeDrums = true;
-    liveJamReq_.prompt = liveJamPromptBuf_;
+    // Default Live AI Jam plan autonomously inferred from default Mozart + Beethoven prompt
+    liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false);
     if (!audio.isStreamOpen()) {
         setStatus("AUDIO WARNING: Could not open audio device (" + audio.lastError() + ") — pick a device in 11. AUDIO SETTINGS.");
     } else if (ai.isModelLoaded()) {
@@ -271,8 +263,66 @@ void StudioUI::initialize(AudioEngine& audio, ModelManager& models, LibInferEngi
     }
 }
 
+void StudioUI::rescanSoundFonts(const AudioEngine& audio) {
+    std::vector<std::string> dirs = {
+        (paths_.exeDir / "sounds").string(),
+        paths_.soundsDir.string(),
+        (paths_.dataRoot / "sounds").string()
+    };
+    availableSoundFonts_ = AudioEngine::scanSoundFonts(dirs);
+    loadedSf2Presets_ = audio.listLoadedSoundFontPresets();
+    selectedSf2Idx_ = -1;
+    std::error_code ec;
+    auto curCanon = audio.soundFontPath().empty() ? std::filesystem::path{}
+                                                  : std::filesystem::weakly_canonical(audio.soundFontPath(), ec);
+    for (int i = 0; i < static_cast<int>(availableSoundFonts_.size()); ++i) {
+        auto pCanon = std::filesystem::weakly_canonical(availableSoundFonts_[i].path, ec);
+        if (!curCanon.empty() && pCanon == curCanon) {
+            selectedSf2Idx_ = i;
+            break;
+        }
+    }
+}
+
+bool StudioUI::rebuildCustomSoundFont(AudioEngine& audio, std::string& statusOut) {
+    namespace fs = std::filesystem;
+    fs::path exeSounds = paths_.exeDir / "sounds";
+    fs::path outPath = exeSounds / "custom.sf2";
+    std::string err;
+    if (!audio.instruments().exportCustomSoundFont(outPath.string(), err)) {
+        statusOut = "Failed to build custom.sf2: " + err;
+        return false;
+    }
+    // Also mirror into dataRoot/sounds/custom.sf2 if distinct so both locations stay in sync
+    std::error_code ec;
+    if (fs::weakly_canonical(exeSounds, ec) != fs::weakly_canonical(paths_.soundsDir, ec)) {
+        fs::create_directories(paths_.soundsDir, ec);
+        fs::copy_file(outPath, paths_.soundsDir / "custom.sf2", fs::copy_options::overwrite_existing, ec);
+    }
+    // If custom.sf2 is already the active SoundFont in FluidSynth, reload it seamlessly
+    if (audio.hasSoundFont() && fs::path(audio.soundFontPath()).filename() == "custom.sf2") {
+        std::string reloadErr;
+        audio.loadSoundFont(outPath.string(), reloadErr);
+    }
+    rescanSoundFonts(audio);
+    size_t totalCustom = audio.instruments().userCustomPresets().size() + audio.instruments().userOplPatches().size();
+    statusOut = "Updated custom.sf2 (" + std::to_string(totalCustom) + " instruments) at " + outPath.string();
+    return true;
+}
+
 void StudioUI::syncSongToAudio(AudioEngine& audio, const MidiSong& song) {
     audio.sendAllNotesOff();
+    audio.sequencer().compileAndPublish(song);
+    hasAnalysis_ = false;
+}
+
+void StudioUI::syncSongLive(AudioEngine& audio, const MidiSong& song) {
+    // Glitch-free live update during playback: NEVER calls AllNotesOff or clears reverb/delay/chorus FX buffers!
+    for (const auto& t : song.tracks) {
+        audio.sendProgramChange(t.engine, t.channel, t.program);
+        uint8_t ccVol = static_cast<uint8_t>(std::clamp(t.volume * 127.0f, 0.0f, 127.0f));
+        audio.sendControlChange(t.engine, t.channel, 7, ccVol);
+    }
     audio.sequencer().compileAndPublish(song);
     hasAnalysis_ = false;
 }
@@ -506,8 +556,8 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
         case StudioSection::VirtualPiano:      renderVirtualPianoSection(audio, trainer, piano, project, nowSec); break;
         case StudioSection::NoteTraining:      renderNoteTraining(audio, trainer, piano, project, nowSec); break;
         case StudioSection::MidiEditor:        renderMidiEditor(audio, project); break;
-        case StudioSection::InstrumentLibrary: renderInstrumentLibrary(audio, project); break;
-        case StudioSection::AiInstrumentLab:   renderAiInstrumentLab(audio, ai, project); break;
+        case StudioSection::InstrumentLibrary: renderInstrumentLibrary(audio, piano, project); break;
+        case StudioSection::AiInstrumentLab:   renderAiInstrumentLab(audio, ai, piano, project); break;
         case StudioSection::AiMidiAnalyzer:    renderAiMidiAnalyzer(audio, ai, project); break;
         case StudioSection::ModelManager:      renderModelManager(models, ai); break;
         case StudioSection::AudioSettings:     renderAudioSettings(audio, project); break;
@@ -571,7 +621,7 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
         bool lp = seq.isLooping();
         if (ImGui::Checkbox("Loop##vp", &lp)) seq.setLoop(lp, 0.0, seq.durationSeconds());
         ImGui::SameLine();
-        if (ImGui::SmallButton("Panic (Mute)")) { piano.releaseAll(audio); audio.sendAllNotesOff(); }
+        if (ImGui::SmallButton("Panic (Mute)")) { piano.releaseAll(audio); audio.sendPanic(); }
         ImGui::SameLine();
         ImGui::TextDisabled("| %s", project.song.title.c_str());
         ImGui::Separator();
@@ -801,12 +851,19 @@ void StudioUI::renderMidiPlayer(AudioEngine& audio, StudioProject& proj) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(115);
         int e = static_cast<int>(t.engine);
-        if (ImGui::Combo("##eng", &e, engNames, 3)) { t.engine = static_cast<SynthEngineType>(e); changed = true; }
+        if (ImGui::Combo("##eng", &e, engNames, 3)) {
+            SynthEngineType oldEng = t.engine;
+            t.engine = static_cast<SynthEngineType>(e);
+            audio.sendChannelNotesOff(oldEng, t.channel);
+            audio.sendProgramChange(t.engine, t.channel, t.program);
+            changed = true;
+        }
         flowSameLine(190.0f);
         ImGui::SetNextItemWidth(180);
         int pr = t.program;
         if (ImGui::Combo("##gm", &pr, gmInstrumentNames().data(), 128)) {
             t.program = static_cast<uint8_t>(pr);
+            audio.clearChannelOverride(t.channel);
             audio.sendProgramChange(t.engine, t.channel, t.program);
             changed = true;
         }
@@ -817,7 +874,7 @@ void StudioUI::renderMidiPlayer(AudioEngine& audio, StudioProject& proj) {
         ImGui::TextWrapped("%s (Ch %d, %zu notes)", t.name.c_str(), t.channel + 1, t.notes.size());
         ImGui::PopID();
     }
-    if (changed) syncSongToAudio(audio, proj.song);
+    if (changed) syncSongLive(audio, proj.song);
 }
 
 void StudioUI::renderVirtualPianoSection(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano,
@@ -835,7 +892,7 @@ void StudioUI::renderVirtualPianoSection(AudioEngine& audio, NoteByNoteTrainer& 
     bool lp = seq.isLooping();
     if (ImGui::Checkbox("Loop", &lp)) seq.setLoop(lp, 0.0, seq.durationSeconds());
     flowSameLine(130.0f);
-    if (ImGui::Button("Panic (All Notes Off)")) { piano.releaseAll(audio); audio.sendAllNotesOff(); }
+    if (ImGui::Button("Panic (All Notes Off)")) { piano.releaseAll(audio); audio.sendPanic(); }
     ImGui::Separator();
     piano.renderImGui(audio, trainer, nowSec, &proj.song);
 }
@@ -974,159 +1031,417 @@ void StudioUI::renderMidiEditor(AudioEngine& audio, StudioProject& proj) {
     ImGui::TextDisabled("| Song: %s", proj.song.title.c_str());
     ImGui::Separator();
 
-    if (pianoRoll_.renderImGui(proj.song, audio)) syncSongToAudio(audio, proj.song);
-    ImGui::Separator();
-    if (ImGui::Button("AI Music Repair Scan")) repairSuggestions_ = AiComposer::analyzeForRepairs(proj.song);
-    flowSameLine(360.0f);
-    ImGui::SetNextItemWidth(220); ImGui::InputText("Compare MIDI Path", comparePathBuf_, sizeof(comparePathBuf_));
-    flowSameLine(150.0f);
-    if (ImGui::Button("Compare Two MIDIs")) {
-        MidiSong other; std::string err;
-        if (MidiFileIO::load(comparePathBuf_, other, err)) {
-            lastCompare_ = AiComposer::compareSongs(proj.song, other);
-            hasCompare_ = true;
-        } else setStatus(err);
-    }
-    if (hasCompare_) ImGui::TextWrapped("MIDI Comparison: %s", lastCompare_.summary.c_str());
-    for (size_t i = 0; i < std::min<size_t>(repairSuggestions_.size(), 8); ++i) {
-        const auto& s = repairSuggestions_[i];
-        // Put Apply button on the left so long issue descriptions wrap cleanly on the right without hiding Apply
-        if (ImGui::SmallButton(("Apply##rep" + std::to_string(i)).c_str())) {
-            pianoRoll_.pushUndoSnapshot(proj.song);
-            AiComposer::applyRepair(proj.song, s);
-            syncSongToAudio(audio, proj.song);
-            repairSuggestions_.erase(repairSuggestions_.begin() + i);
-            break;
+    if (pianoRoll_.renderImGui(proj.song, audio)) syncSongLive(audio, proj.song);
+    if (ImGui::CollapsingHeader("AI Music Repair & MIDI Comparison")) {
+        if (ImGui::Button("AI Music Repair Scan")) repairSuggestions_ = AiComposer::analyzeForRepairs(proj.song);
+        flowSameLine(360.0f);
+        ImGui::SetNextItemWidth(220); ImGui::InputText("Compare MIDI Path", comparePathBuf_, sizeof(comparePathBuf_));
+        flowSameLine(150.0f);
+        if (ImGui::Button("Compare Two MIDIs")) {
+            MidiSong other; std::string err;
+            if (MidiFileIO::load(comparePathBuf_, other, err)) {
+                lastCompare_ = AiComposer::compareSongs(proj.song, other);
+                hasCompare_ = true;
+            } else setStatus(err);
         }
-        ImGui::SameLine();
-        ImGui::TextWrapped("%s", s.issue.c_str());
+        if (hasCompare_) ImGui::TextWrapped("MIDI Comparison: %s", lastCompare_.summary.c_str());
+        for (size_t i = 0; i < std::min<size_t>(repairSuggestions_.size(), 8); ++i) {
+            const auto& s = repairSuggestions_[i];
+            if (ImGui::SmallButton(("Apply##rep" + std::to_string(i)).c_str())) {
+                pianoRoll_.pushUndoSnapshot(proj.song);
+                AiComposer::applyRepair(proj.song, s);
+                syncSongLive(audio, proj.song);
+                repairSuggestions_.erase(repairSuggestions_.begin() + i);
+                break;
+            }
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", s.issue.c_str());
+        }
     }
 }
 
-void StudioUI::renderInstrumentLibrary(AudioEngine& audio, StudioProject& proj) {
-    ImGui::TextWrapped("Complete General MIDI (0-127) + AdLib OPL2/OPL3 + Custom Presets");
-    ImGui::InputText("FluidSynth .sf2 Path", sf2PathBuf_, sizeof(sf2PathBuf_)); flowSameLine(130.0f);
-    if (ImGui::Button("Load SoundFont")) {
-        std::string err;
-        setStatus(audio.loadSoundFont(sf2PathBuf_, err) ? "SoundFont loaded!" : err);
+void StudioUI::renderInstrumentLibrary(AudioEngine& audio, VirtualPiano& piano, StudioProject& proj) {
+    textColoredWrapped(ImVec4(0.0f, 0.92f, 1.0f, 1.0f),
+                       "INSTRUMENT LIBRARY — CLICK ANY INSTRUMENT TO PLAY ON VIRTUAL PIANO IMMEDIATELY");
+    ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.65f, 1.0f), "Active on Piano: %s", pianoActiveInstrumentLabel_.c_str());
+
+    // --- Auto-Scanned SoundFont (.sf2 / .sf3) Switcher ---
+    ImGui::Separator();
+    std::string curSfLabel = availableSoundFonts_.empty()
+                                 ? "(No .sf2/.sf3 found in sounds/ folder)"
+                                 : (selectedSf2Idx_ >= 0 && selectedSf2Idx_ < static_cast<int>(availableSoundFonts_.size())
+                                        ? availableSoundFonts_[selectedSf2Idx_].name
+                                        : (audio.hasSoundFont() ? std::filesystem::path(audio.soundFontPath()).filename().string()
+                                                                : "Select SoundFont (.sf2)..."));
+    ImGui::SetNextItemWidth(270.0f);
+    if (ImGui::BeginCombo("SoundFont (sounds/)##sf2Pick", curSfLabel.c_str())) {
+        for (int i = 0; i < static_cast<int>(availableSoundFonts_.size()); ++i) {
+            const auto& sf = availableSoundFonts_[i];
+            char itemLbl[256];
+            std::snprintf(itemLbl, sizeof(itemLbl), "%s (%.1f MB)", sf.name.c_str(), sf.sizeBytes / 1048576.0);
+            if (ImGui::Selectable(itemLbl, i == selectedSf2Idx_)) {
+                std::string err;
+                if (audio.loadSoundFont(sf.path, err)) {
+                    selectedSf2Idx_ = i;
+                    std::snprintf(sf2PathBuf_, sizeof(sf2PathBuf_), "%s", sf.path.c_str());
+                    loadedSf2Presets_ = audio.listLoadedSoundFontPresets();
+                    setStatus("Switched SoundFont to: " + sf.name + " (" + std::to_string(loadedSf2Presets_.size()) + " presets)");
+                } else {
+                    setStatus(err);
+                }
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Rescan sounds/")) {
+        rescanSoundFonts(audio);
+        setStatus("Scanned sounds/: found " + std::to_string(availableSoundFonts_.size()) + " SoundFont file(s).");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Build / Update custom.sf2")) {
+        std::string sfStatus;
+        rebuildCustomSoundFont(audio, sfStatus);
+        setStatus(sfStatus);
     }
 
-    float listW = std::clamp(ImGui::GetContentRegionAvail().x * 0.42f, 220.0f, 380.0f);
-    ImGui::BeginChild("##gmList", ImVec2(listW, 0), true);
-    const auto& names = gmInstrumentNames();
-    for (int p = 0; p < 128; ++p) {
-        char lbl[128];
-        std::snprintf(lbl, sizeof(lbl), "%03d | [%s] %s", p, gmCategoryName(static_cast<uint8_t>(p)), names[p]);
-        if (ImGui::Selectable(lbl, p == libSelectedProgram_)) libSelectedProgram_ = p;
+    // Engine Filter & Search Bar
+    ImGui::Separator();
+    static const char* kFilterLabels[] = {"All Engines", "FluidSynth (SF2)", "AdLib OPL3", "Custom Synth"};
+    for (int f = 0; f < 4; ++f) {
+        if (f > 0) ImGui::SameLine();
+        bool active = (libEngineFilter_ == f);
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.56f, 0.85f, 1.0f));
+        if (ImGui::SmallButton(kFilterLabels[f])) libEngineFilter_ = f;
+        if (active) ImGui::PopStyleColor();
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(190.0f);
+    ImGui::InputTextWithHint("##libSearch", "Search instruments...", libSearchBuf_, sizeof(libSearchBuf_));
+
+    std::string qLow = libSearchBuf_;
+    std::transform(qLow.begin(), qLow.end(), qLow.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    auto matchesFilter = [&](const std::string& text) {
+        if (qLow.empty()) return true;
+        std::string lo = text;
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return lo.find(qLow) != std::string::npos;
+    };
+
+    auto activateOnPiano = [&](SynthEngineType eng, uint8_t prog, const std::string& label,
+                               const CustomSynthPreset* customOv, const OplPatch* oplOv) {
+        SynthEngineType oldEng = piano.engine;
+        if (oldEng != eng) audio.sendChannelNotesOff(oldEng, piano.channel);
+        piano.engine = eng;
+        piano.gmProgram = prog;
+        if (customOv) {
+            audio.previewCustomPreset(piano.channel, *customOv);
+        } else if (oplOv) {
+            audio.previewOplPatch(piano.channel, *oplOv);
+        } else {
+            audio.clearChannelOverride(piano.channel);
+            audio.sendProgramChange(eng, piano.channel, prog);
+        }
+        pianoActiveInstrumentLabel_ = label;
+        setStatus("Piano active: " + label);
+    };
+
+    float listW = std::clamp(ImGui::GetContentRegionAvail().x * 0.54f, 260.0f, 480.0f);
+    ImGui::BeginChild("##instUnifiedList", ImVec2(listW, 0), true);
+    const auto& gmNames = gmInstrumentNames();
+    const auto& userCustoms = audio.instruments().userCustomPresets();
+    const auto& userOpls = audio.instruments().userOplPatches();
+
+    // 1. Saved User Custom Synth Presets
+    if (libEngineFilter_ == 0 || libEngineFilter_ == 3) {
+        if (!userCustoms.empty()) {
+            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.72f, 1.0f), "--- Custom Synth Presets (%zu) ---", userCustoms.size());
+            for (int i = 0; i < static_cast<int>(userCustoms.size()); ++i) {
+                const auto& cs = userCustoms[i];
+                if (!matchesFilter(cs.name)) continue;
+                std::string lbl = "[Custom] " + cs.name + "##uc_" + std::to_string(i);
+                bool sel = (libSelectedKind_ == 3 && libSelectedIndex_ == i);
+                if (ImGui::Selectable(lbl.c_str(), sel)) {
+                    libSelectedKind_ = 3; libSelectedIndex_ = i;
+                    activateOnPiano(SynthEngineType::CustomSynth, 0, "[Custom] " + cs.name, &cs, nullptr);
+                }
+            }
+        }
+    }
+
+    // 2. Saved User AdLib OPL3 Patches
+    if (libEngineFilter_ == 0 || libEngineFilter_ == 2) {
+        if (!userOpls.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "--- Custom AdLib OPL3 Patches (%zu) ---", userOpls.size());
+            for (int i = 0; i < static_cast<int>(userOpls.size()); ++i) {
+                const auto& op = userOpls[i];
+                if (!matchesFilter(op.name)) continue;
+                std::string lbl = "[OPL3 Custom] " + op.name + "##uo_" + std::to_string(i);
+                bool sel = (libSelectedKind_ == 4 && libSelectedIndex_ == i);
+                if (ImGui::Selectable(lbl.c_str(), sel)) {
+                    libSelectedKind_ = 4; libSelectedIndex_ = i;
+                    activateOnPiano(SynthEngineType::AdLibOPL, 0, "[OPL3] " + op.name, nullptr, &op);
+                }
+            }
+        }
+    }
+
+    // 3. FluidSynth / Loaded SF2 Presets (real SF2 presets if loaded, else GM 0-127)
+    if (libEngineFilter_ == 0 || libEngineFilter_ == 1) {
+        if (!loadedSf2Presets_.empty()) {
+            ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "--- FluidSynth SF2 Presets (%zu) ---", loadedSf2Presets_.size());
+            for (int i = 0; i < static_cast<int>(loadedSf2Presets_.size()); ++i) {
+                const auto& pr = loadedSf2Presets_[i];
+                if (!matchesFilter(pr.name)) continue;
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "[SF2 %03d:%03d] %s##sfp_%d", pr.bank, pr.program, pr.name.c_str(), i);
+                bool sel = (libSelectedKind_ == 5 && libSelectedIndex_ == i);
+                if (ImGui::Selectable(lbl, sel)) {
+                    libSelectedKind_ = 5; libSelectedIndex_ = i; libSelectedProgram_ = pr.program & 0x7F;
+                    activateOnPiano(SynthEngineType::FluidSynth, static_cast<uint8_t>(pr.program & 0x7F),
+                                    "[SF2] " + pr.name, nullptr, nullptr);
+                }
+            }
+        } else {
+            ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "--- FluidSynth / GM Bank (0-127) ---");
+            for (int p = 0; p < 128; ++p) {
+                std::string entry = std::string(gmCategoryName(static_cast<uint8_t>(p))) + " " + gmNames[p];
+                if (!matchesFilter(entry)) continue;
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "[Fluid %03d] %s (%s)##fl_%d", p, gmNames[p], gmCategoryName(static_cast<uint8_t>(p)), p);
+                bool sel = (libSelectedKind_ == 0 && libSelectedIndex_ == p);
+                if (ImGui::Selectable(lbl, sel)) {
+                    libSelectedKind_ = 0; libSelectedIndex_ = p; libSelectedProgram_ = p;
+                    activateOnPiano(SynthEngineType::FluidSynth, static_cast<uint8_t>(p),
+                                    std::string("[Fluid] ") + gmNames[p], nullptr, nullptr);
+                }
+            }
+        }
+    }
+
+    // 4. Built-in AdLib OPL3 GM Bank (0-127)
+    if (libEngineFilter_ == 0 || libEngineFilter_ == 2) {
+        ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.25f, 1.0f), "--- AdLib OPL3 GM Bank (0-127) ---");
+        for (int p = 0; p < 128; ++p) {
+            std::string entry = std::string("OPL ") + gmNames[p] + " " + gmCategoryName(static_cast<uint8_t>(p));
+            if (!matchesFilter(entry)) continue;
+            char lbl[160];
+            std::snprintf(lbl, sizeof(lbl), "[AdLib %03d] %s##opl_%d", p, gmNames[p], p);
+            bool sel = (libSelectedKind_ == 1 && libSelectedIndex_ == p);
+            if (ImGui::Selectable(lbl, sel)) {
+                libSelectedKind_ = 1; libSelectedIndex_ = p; libSelectedProgram_ = p;
+                activateOnPiano(SynthEngineType::AdLibOPL, static_cast<uint8_t>(p),
+                                std::string("[AdLib OPL3] ") + gmNames[p], nullptr, nullptr);
+            }
+        }
+    }
+
+    // 5. Built-in Custom Synth GM Bank (0-127)
+    if (libEngineFilter_ == 0 || libEngineFilter_ == 3) {
+        ImGui::TextColored(ImVec4(0.75f, 0.55f, 1.0f, 1.0f), "--- Custom Subtractive GM Bank (0-127) ---");
+        for (int p = 0; p < 128; ++p) {
+            std::string entry = std::string("Custom ") + gmNames[p] + " " + gmCategoryName(static_cast<uint8_t>(p));
+            if (!matchesFilter(entry)) continue;
+            char lbl[160];
+            std::snprintf(lbl, sizeof(lbl), "[Synth %03d] %s##cs_%d", p, gmNames[p], p);
+            bool sel = (libSelectedKind_ == 2 && libSelectedIndex_ == p);
+            if (ImGui::Selectable(lbl, sel)) {
+                libSelectedKind_ = 2; libSelectedIndex_ = p; libSelectedProgram_ = p;
+                activateOnPiano(SynthEngineType::CustomSynth, static_cast<uint8_t>(p),
+                                std::string("[Custom Synth] ") + gmNames[p], nullptr, nullptr);
+            }
+        }
     }
     ImGui::EndChild();
+
+    // Right Preview & Assignment Pane
     ImGui::SameLine();
     ImGui::BeginChild("##gmPreview", ImVec2(0, 0), true);
-    ImGui::TextWrapped("Program %d: %s (%s)", libSelectedProgram_, names[libSelectedProgram_],
-                       gmCategoryName(static_cast<uint8_t>(libSelectedProgram_)));
-    if (ImGui::Button("Preview FluidSynth/Custom")) {
-        audio.sendProgramChange(SynthEngineType::FluidSynth, 0, static_cast<uint8_t>(libSelectedProgram_));
-        audio.sendNoteOn(SynthEngineType::FluidSynth, 0, 60, 100);
-        audio.sendNoteOn(SynthEngineType::FluidSynth, 0, 64, 95);
-        audio.sendNoteOn(SynthEngineType::FluidSynth, 0, 67, 95);
-    }
-    flowSameLine(150.0f);
-    if (ImGui::Button("Preview AdLib OPL3")) {
-        audio.sendProgramChange(SynthEngineType::AdLibOPL, 0, static_cast<uint8_t>(libSelectedProgram_));
-        audio.sendNoteOn(SynthEngineType::AdLibOPL, 0, 60, 100);
-        audio.sendNoteOn(SynthEngineType::AdLibOPL, 0, 64, 95);
-        audio.sendNoteOn(SynthEngineType::AdLibOPL, 0, 67, 95);
-    }
-    flowSameLine(110.0f);
-    if (ImGui::Button("Stop Preview")) audio.sendAllNotesOff();
-    if (!proj.song.tracks.empty() && ImGui::Button("Assign to Track 1")) {
-        proj.song.tracks[0].program = static_cast<uint8_t>(libSelectedProgram_);
-        syncSongToAudio(audio, proj.song);
-    }
+    ImGui::TextWrapped("Selected on Piano:\n%s", pianoActiveInstrumentLabel_.c_str());
     ImGui::Separator();
-    ImGui::TextWrapped("Saved Custom Presets (%zu OPL, %zu Subtractive)",
-                       audio.instruments().userOplPatches().size(), audio.instruments().userCustomPresets().size());
-    if (ImGui::Button("Save Presets to instruments/")) audio.instruments().savePresetsToDir(paths_.instrumentsDir.string());
+
+    if (ImGui::Button("Preview Chord", ImVec2(130, 30))) {
+        audio.sendNoteOn(piano.engine, piano.channel, 60, 100);
+        audio.sendNoteOn(piano.engine, piano.channel, 64, 92);
+        audio.sendNoteOn(piano.engine, piano.channel, 67, 94);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Stop Preview", ImVec2(110, 30))) {
+        audio.sendChannelNotesOff(piano.engine, piano.channel);
+    }
+
+    if (!proj.song.tracks.empty()) {
+        ImGui::Separator();
+        static int assignTrkIdx = 0;
+        assignTrkIdx = std::clamp(assignTrkIdx, 0, static_cast<int>(proj.song.tracks.size()) - 1);
+        ImGui::SetNextItemWidth(170.0f);
+        if (ImGui::BeginCombo("Target Track", proj.song.tracks[assignTrkIdx].name.c_str())) {
+            for (int ti = 0; ti < static_cast<int>(proj.song.tracks.size()); ++ti) {
+                if (ImGui::Selectable((std::to_string(ti + 1) + ": " + proj.song.tracks[ti].name).c_str(), ti == assignTrkIdx))
+                    assignTrkIdx = ti;
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::Button("Assign to Selected Track (Live)", ImVec2(220, 28))) {
+            auto& tr = proj.song.tracks[assignTrkIdx];
+            SynthEngineType oldEng = tr.engine;
+            tr.engine = piano.engine;
+            tr.program = piano.gmProgram;
+            if (oldEng != tr.engine) audio.sendChannelNotesOff(oldEng, tr.channel);
+            if (libSelectedKind_ == 3 && libSelectedIndex_ < static_cast<int>(userCustoms.size())) {
+                audio.previewCustomPreset(tr.channel, userCustoms[libSelectedIndex_]);
+            } else if (libSelectedKind_ == 4 && libSelectedIndex_ < static_cast<int>(userOpls.size())) {
+                audio.previewOplPatch(tr.channel, userOpls[libSelectedIndex_]);
+            } else {
+                audio.clearChannelOverride(tr.channel);
+            }
+            syncSongLive(audio, proj.song);
+            setStatus("Assigned " + pianoActiveInstrumentLabel_ + " to " + tr.name + " seamlessly!");
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::TextWrapped("Custom SoundFont Bank (custom.sf2)");
+    ImGui::TextWrapped("Saved Presets: %zu Subtractive, %zu OPL3", userCustoms.size(), userOpls.size());
+    if (ImGui::Button("Save JSON + Export All to custom.sf2", ImVec2(-1, 30))) {
+        audio.instruments().savePresetsToDir(paths_.instrumentsDir.string());
+        std::string sfMsg;
+        rebuildCustomSoundFont(audio, sfMsg);
+        setStatus(sfMsg);
+    }
+
+    ImGui::Separator();
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##sf2Manual", sf2PathBuf_, sizeof(sf2PathBuf_));
+    if (ImGui::Button("Load Custom .sf2 Path", ImVec2(-1, 26))) {
+        std::string err;
+        if (audio.loadSoundFont(sf2PathBuf_, err)) {
+            rescanSoundFonts(audio);
+            setStatus("Loaded SoundFont: " + std::string(sf2PathBuf_));
+        } else {
+            setStatus(err);
+        }
+    }
     ImGui::EndChild();
 }
 
-void StudioUI::renderAiInstrumentLab(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj) {
-    textColoredWrapped(ImVec4(0.0f, 0.9f, 1.0f, 1.0f), "AI CUSTOM INSTRUMENT LABORATORY (OPL2/OPL3 & SUBTRACTIVE SYNTH)");
-    ImGui::InputTextMultiline("Describe Custom Instrument", instPromptBuf_, sizeof(instPromptBuf_), ImVec2(-1, 60));
+void StudioUI::renderAiInstrumentLab(AudioEngine& audio, LibInferEngine& ai, VirtualPiano& piano, StudioProject& proj) {
+    textColoredWrapped(ImVec4(0.0f, 0.9f, 1.0f, 1.0f), "AI CUSTOM INSTRUMENT LABORATORY (OPL2/OPL3 & SUBTRACTIVE SYNTH -> custom.sf2)");
+    ImGui::InputTextMultiline("Describe Custom Instrument", instPromptBuf_, sizeof(instPromptBuf_), ImVec2(-1, 56));
     ImGui::BeginDisabled(aiJobRunning_.load(std::memory_order_acquire));
-    if (ImGui::Button("Generate Playable Instrument Parameters", ImVec2(280, 32))) {
+    if (ImGui::Button("Generate Instrument", ImVec2(200, 32))) {
         std::string promptCopy = instPromptBuf_;
         OplPatch oplCopy = labOpl_;
         CustomSynthPreset synthCopy = labSynth_;
-        startAsyncAiJob(ai, "AI Instrument Design", [this, &ai, promptCopy, oplCopy, synthCopy]() mutable {
+        VirtualPiano* pianoPtr = &piano;
+        startAsyncAiJob(ai, "AI Instrument Design", [this, &ai, promptCopy, oplCopy, synthCopy, pianoPtr]() mutable {
             std::string msg;
             bool used = false;
             AiComposer::designInstrument(ai, promptCopy, oplCopy, synthCopy, msg, used);
-            return [this, oplCopy, synthCopy, msg](AudioEngine&, ModelManager&, StudioProject&) {
+            return [this, oplCopy, synthCopy, msg, pianoPtr](AudioEngine& a, ModelManager&, StudioProject&) {
                 labOpl_ = oplCopy;
                 labSynth_ = synthCopy;
-                setStatus("Done! " + msg);
+                // Auto-activate the newly generated instrument on Virtual Piano immediately so you can play & test!
+                if (pianoPtr) {
+                    if (pianoPtr->engine != SynthEngineType::CustomSynth) {
+                        a.sendChannelNotesOff(pianoPtr->engine, pianoPtr->channel);
+                    }
+                    pianoPtr->engine = SynthEngineType::CustomSynth;
+                    a.previewCustomPreset(pianoPtr->channel, labSynth_);
+                    a.previewOplPatch(pianoPtr->channel, labOpl_);
+                }
+                pianoActiveInstrumentLabel_ = "[AI Custom] " + labSynth_.name;
+                setStatus("Done! (" + labSynth_.name + ") — play on Virtual Piano to test!");
             };
         });
     }
     ImGui::EndDisabled();
-    flowSameLine(155.0f);
-    if (ImGui::Button("Preview Subtractive", ImVec2(145, 32))) {
-        audio.previewCustomPreset(0, labSynth_);
-        audio.sendNoteOn(SynthEngineType::CustomSynth, 0, 60, 105);
-        audio.sendNoteOn(SynthEngineType::CustomSynth, 0, 67, 95);
+    flowSameLine(170.0f);
+    if (ImGui::Button("Test on Piano (Custom)", ImVec2(165, 32))) {
+        if (piano.engine != SynthEngineType::CustomSynth) audio.sendChannelNotesOff(piano.engine, piano.channel);
+        piano.engine = SynthEngineType::CustomSynth;
+        audio.previewCustomPreset(piano.channel, labSynth_);
+        pianoActiveInstrumentLabel_ = "[AI Custom] " + labSynth_.name;
+        audio.sendNoteOn(SynthEngineType::CustomSynth, piano.channel, 60, 104);
+        audio.sendNoteOn(SynthEngineType::CustomSynth, piano.channel, 64, 96);
+        audio.sendNoteOn(SynthEngineType::CustomSynth, piano.channel, 67, 98);
+        setStatus("Piano testing Custom Synth: " + labSynth_.name);
     }
-    flowSameLine(145.0f);
-    if (ImGui::Button("Preview OPL3 FM", ImVec2(135, 32))) {
-        audio.previewOplPatch(0, labOpl_);
-        audio.sendNoteOn(SynthEngineType::AdLibOPL, 0, 60, 105);
-        audio.sendNoteOn(SynthEngineType::AdLibOPL, 0, 67, 95);
+    flowSameLine(160.0f);
+    if (ImGui::Button("Test on Piano (OPL3)", ImVec2(150, 32))) {
+        if (piano.engine != SynthEngineType::AdLibOPL) audio.sendChannelNotesOff(piano.engine, piano.channel);
+        piano.engine = SynthEngineType::AdLibOPL;
+        audio.previewOplPatch(piano.channel, labOpl_);
+        pianoActiveInstrumentLabel_ = "[AI OPL3] " + labOpl_.name;
+        audio.sendNoteOn(SynthEngineType::AdLibOPL, piano.channel, 60, 104);
+        audio.sendNoteOn(SynthEngineType::AdLibOPL, piano.channel, 64, 96);
+        audio.sendNoteOn(SynthEngineType::AdLibOPL, piano.channel, 67, 98);
+        setStatus("Piano testing OPL3 FM: " + labOpl_.name);
     }
-    flowSameLine(115.0f);
-    if (ImGui::Button("Save Preset", ImVec2(105, 32))) {
-        audio.instruments().addOrUpdateOplPatch(labOpl_);
-        audio.instruments().addOrUpdateCustomPreset(labSynth_);
+    flowSameLine(190.0f);
+    if (ImGui::Button("Save Instrument (+ custom.sf2)", ImVec2(215, 32))) {
+        // Use AI instrument name; if it already exists, append sequential number (Name 2, Name 3, ...)
+        CustomSynthPreset toSaveCustom = labSynth_;
+        toSaveCustom.name = audio.instruments().makeUniqueCustomName(labSynth_.name);
+        OplPatch toSaveOpl = labOpl_;
+        toSaveOpl.name = audio.instruments().makeUniqueOplName("OPL " + toSaveCustom.name);
+        labSynth_.name = toSaveCustom.name;
+        labOpl_.name = toSaveOpl.name;
+
+        audio.instruments().addOrUpdateCustomPreset(toSaveCustom);
+        audio.instruments().addOrUpdateOplPatch(toSaveOpl);
         audio.instruments().savePresetsToDir(paths_.instrumentsDir.string());
-        setStatus("Saved custom instrument preset: " + labSynth_.name);
+        std::string sfMsg;
+        rebuildCustomSoundFont(audio, sfMsg);
+        pianoActiveInstrumentLabel_ = "[Custom] " + toSaveCustom.name;
+        setStatus("Saved '" + toSaveCustom.name + "' & added to custom.sf2!");
     }
     if (!proj.song.tracks.empty()) {
         flowSameLine(145.0f);
         if (ImGui::Button("Assign to Track 1", ImVec2(135, 32))) {
+            SynthEngineType oldEng = proj.song.tracks[0].engine;
             proj.song.tracks[0].engine = SynthEngineType::CustomSynth;
+            if (oldEng != SynthEngineType::CustomSynth) audio.sendChannelNotesOff(oldEng, proj.song.tracks[0].channel);
             audio.previewCustomPreset(proj.song.tracks[0].channel, labSynth_);
-            syncSongToAudio(audio, proj.song);
+            syncSongLive(audio, proj.song);
+            setStatus("Assigned '" + labSynth_.name + "' to Track 1 live!");
         }
     }
 
+    ImGui::Separator();
     ImGui::Columns(2);
     ImGui::TextWrapped("Subtractive Synth Editor (%s)", labSynth_.name.c_str());
     const char* waves[] = {"Sine", "Triangle", "Saw", "Square", "Pulse", "Noise"};
     int w1 = static_cast<int>(labSynth_.osc1Wave), w2 = static_cast<int>(labSynth_.osc2Wave);
-    if (ImGui::Combo("Osc 1", &w1, waves, 6)) labSynth_.osc1Wave = static_cast<OscWave>(w1);
-    if (ImGui::Combo("Osc 2", &w2, waves, 6)) labSynth_.osc2Wave = static_cast<OscWave>(w2);
-    ImGui::SliderFloat("Osc 2 Mix", &labSynth_.osc2Mix, 0.0f, 1.0f);
-    ImGui::SliderFloat("Detune (cents)", &labSynth_.osc2DetuneCents, -40.0f, 40.0f);
-    ImGui::SliderFloat("Attack", &labSynth_.attackSec, 0.002f, 2.0f);
-    ImGui::SliderFloat("Decay", &labSynth_.decaySec, 0.02f, 3.0f);
-    ImGui::SliderFloat("Sustain", &labSynth_.sustainLevel, 0.0f, 1.0f);
-    ImGui::SliderFloat("Release", &labSynth_.releaseSec, 0.02f, 4.0f);
-    ImGui::SliderFloat("Cutoff Hz", &labSynth_.filterCutoffHz, 120.0f, 15000.0f);
-    ImGui::SliderFloat("Resonance", &labSynth_.filterResonance, 0.0f, 0.9f);
-    ImGui::SliderFloat("LFO Rate Hz", &labSynth_.lfoRateHz, 0.1f, 15.0f);
+    bool synthTouched = false;
+    if (ImGui::Combo("Osc 1", &w1, waves, 6)) { labSynth_.osc1Wave = static_cast<OscWave>(w1); synthTouched = true; }
+    if (ImGui::Combo("Osc 2", &w2, waves, 6)) { labSynth_.osc2Wave = static_cast<OscWave>(w2); synthTouched = true; }
+    if (ImGui::SliderFloat("Osc 2 Mix", &labSynth_.osc2Mix, 0.0f, 1.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Detune (cents)", &labSynth_.osc2DetuneCents, -40.0f, 40.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Attack", &labSynth_.attackSec, 0.002f, 2.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Decay", &labSynth_.decaySec, 0.02f, 3.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Sustain", &labSynth_.sustainLevel, 0.0f, 1.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Release", &labSynth_.releaseSec, 0.02f, 4.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Cutoff Hz", &labSynth_.filterCutoffHz, 120.0f, 15000.0f)) synthTouched = true;
+    if (ImGui::SliderFloat("Resonance", &labSynth_.filterResonance, 0.0f, 0.9f)) synthTouched = true;
+    if (ImGui::SliderFloat("LFO Rate Hz", &labSynth_.lfoRateHz, 0.1f, 15.0f)) synthTouched = true;
+    if (synthTouched) audio.previewCustomPreset(piano.channel, labSynth_);
 
     ImGui::NextColumn();
     ImGui::TextWrapped("AdLib OPL2/OPL3 FM Patch (%s)", labOpl_.name.c_str());
     int fb = labOpl_.feedback, mm = labOpl_.mod.mult, mtl = labOpl_.mod.tl, mw = labOpl_.mod.waveform;
     int cm = labOpl_.car.mult, cw = labOpl_.car.waveform, car = labOpl_.car.ar, crr = labOpl_.car.rr;
-    if (ImGui::SliderInt("Feedback (0-7)", &fb, 0, 7)) labOpl_.feedback = static_cast<uint8_t>(fb);
-    ImGui::Checkbox("Additive Mode", &labOpl_.additive);
-    if (ImGui::SliderInt("Mod Mult", &mm, 0, 15)) labOpl_.mod.mult = static_cast<uint8_t>(mm);
-    if (ImGui::SliderInt("Mod Level (TL)", &mtl, 0, 63)) labOpl_.mod.tl = static_cast<uint8_t>(mtl);
-    if (ImGui::SliderInt("Mod OPL3 Wave", &mw, 0, 7)) labOpl_.mod.waveform = static_cast<uint8_t>(mw);
-    if (ImGui::SliderInt("Car Mult", &cm, 0, 15)) labOpl_.car.mult = static_cast<uint8_t>(cm);
-    if (ImGui::SliderInt("Car OPL3 Wave", &cw, 0, 7)) labOpl_.car.waveform = static_cast<uint8_t>(cw);
-    if (ImGui::SliderInt("Car Attack", &car, 0, 15)) labOpl_.car.ar = static_cast<uint8_t>(car);
-    if (ImGui::SliderInt("Car Release", &crr, 0, 15)) labOpl_.car.rr = static_cast<uint8_t>(crr);
+    bool oplTouched = false;
+    if (ImGui::SliderInt("Feedback (0-7)", &fb, 0, 7)) { labOpl_.feedback = static_cast<uint8_t>(fb); oplTouched = true; }
+    if (ImGui::Checkbox("Additive Mode", &labOpl_.additive)) oplTouched = true;
+    if (ImGui::SliderInt("Mod Mult", &mm, 0, 15)) { labOpl_.mod.mult = static_cast<uint8_t>(mm); oplTouched = true; }
+    if (ImGui::SliderInt("Mod Level (TL)", &mtl, 0, 63)) { labOpl_.mod.tl = static_cast<uint8_t>(mtl); oplTouched = true; }
+    if (ImGui::SliderInt("Mod OPL3 Wave", &mw, 0, 7)) { labOpl_.mod.waveform = static_cast<uint8_t>(mw); oplTouched = true; }
+    if (ImGui::SliderInt("Car Mult", &cm, 0, 15)) { labOpl_.car.mult = static_cast<uint8_t>(cm); oplTouched = true; }
+    if (ImGui::SliderInt("Car OPL3 Wave", &cw, 0, 7)) { labOpl_.car.waveform = static_cast<uint8_t>(cw); oplTouched = true; }
+    if (ImGui::SliderInt("Car Attack", &car, 0, 15)) { labOpl_.car.ar = static_cast<uint8_t>(car); oplTouched = true; }
+    if (ImGui::SliderInt("Car Release", &crr, 0, 15)) { labOpl_.car.rr = static_cast<uint8_t>(crr); oplTouched = true; }
+    if (oplTouched) audio.previewOplPatch(piano.channel, labOpl_);
     ImGui::Columns(1);
 }
 
@@ -1618,6 +1933,10 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
                 proj.song.tracks.push_back(std::move(nt));
                 dstTrk = &proj.song.tracks.back();
             }
+            if (dstTrk->program != srcTrk.program) {
+                dstTrk->programs.push_back({appendTick, srcTrk.channel, srcTrk.program});
+            }
+            dstTrk->name = srcTrk.name;
             dstTrk->program = srcTrk.program;
             dstTrk->engine = srcTrk.engine;
             for (auto n : srcTrk.notes) {
@@ -1625,6 +1944,9 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
                 n.startTick += appendTick;
                 dstTrk->notes.push_back(n);
             }
+        }
+        if (!phrase.tempoMap.empty()) {
+            proj.song.tempoMap.push_back({appendTick, phrase.tempoMap.front().microsecondsPerQuarter});
         }
         // Publish lock-free WITHOUT calling restart() or allNotesOff() — audio continues 100% seamlessly!
         audio.sequencer().compileAndPublish(proj.song);
@@ -1657,12 +1979,11 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
     // 2. Safety net: if remaining playback drops below 3.0s while the local LLM is still thinking,
     //    instantly generate and append a seamless 4-bar bridge phrase (<1 ms) so Live Jam NEVER stops!
     if (!didAppend && remSec < 3.0) {
-        CompositionRequest bridgeReq = liveJamReq_;
-        bridgeReq.prompt = liveJamPromptBuf_;
-        bridgeReq.durationBars = 4;
+        LiveJamPlan planCopy = liveJamPlan_;
         MidiSong bridge;
         std::string st;
-        AiComposer::composeLiveJamPhrase(ai, bridgeReq, liveJamPhraseIdx_++, false, bridge, st);
+        AiComposer::composeLiveJamDuoPhrase(ai, planCopy, liveJamPromptBuf_, liveJamComplexity_,
+                                            liveJamPhraseIdx_++, false, bridge, st, 4);
         appendPhraseSeamlessly(bridge, st + " (Seamless Bridge)");
     }
 
@@ -1677,15 +1998,15 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
     }
     if (needFetch) {
         if (liveJamThread_.joinable()) liveJamThread_.join();
-        CompositionRequest reqSnap = liveJamReq_;
-        reqSnap.prompt = liveJamPromptBuf_;
-        reqSnap.durationBars = 8;
+        std::string promptSnap = liveJamPromptBuf_;
+        LiveJamPlan planSnap = liveJamPlan_;
+        float compSnap = liveJamComplexity_;
         uint32_t idx = liveJamPhraseIdx_++;
         bool useLlm = liveJamUseLlm_ && ai.isModelLoaded() && !aiJobRunning_.load(std::memory_order_acquire);
-        liveJamThread_ = std::thread([this, &ai, reqSnap, idx, useLlm]() {
+        liveJamThread_ = std::thread([this, &ai, promptSnap, planSnap, compSnap, idx, useLlm]() {
             MidiSong phrase;
             std::string st;
-            AiComposer::composeLiveJamPhrase(ai, reqSnap, idx, useLlm, phrase, st);
+            AiComposer::composeLiveJamDuoPhrase(ai, planSnap, promptSnap, compSnap, idx, useLlm, phrase, st, 8);
             std::lock_guard<std::mutex> lk(liveJamMtx_);
             liveJamNextPhrase_ = std::move(phrase);
             liveJamNextStatus_ = st;
@@ -1697,49 +2018,61 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
 
 void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj) {
     textColoredWrapped(ImVec4(0.0f, 0.95f, 0.85f, 1.0f),
-                       "12. LIVE AI JAM — CONTINUOUS REAL-TIME PROMPT PERFORMANCE");
-    ImGui::TextWrapped("Edit the live prompt below at any time! While enabled, the AI continuously improvises and plays live phrases matching your prompt until you click STOP.");
+                       "12. LIVE AI JAM — AUTONOMOUS 2-INSTRUMENT REAL-TIME PERFORMANCE");
+    ImGui::TextWrapped("Describe the style and 2 instruments in your prompt — the AI chooses style, BPM, key, scale, and both instruments automatically and plays live!");
     ImGui::Separator();
 
-    ImGui::InputTextMultiline("Live Performance Prompt", liveJamPromptBuf_, sizeof(liveJamPromptBuf_), ImVec2(-1, 78));
+    ImGui::InputTextMultiline("Live Performance Prompt", liveJamPromptBuf_, sizeof(liveJamPromptBuf_), ImVec2(-1, 72));
 
-    static const char* kJamGenres[] = {
-        "Jazz", "Blues", "Western", "Disco", "Classic Rock", "Video Game OST",
-        "Funk / Soul", "Lo-Fi Hip-Hop", "Classical", "Anime OST", "Relaxing Piano"
+    // Quick clickable live prompt examples
+    static const char* kExamples[] = {
+        "Mozart style piano solo + Beethoven on drums",
+        "Chopin romantic nocturne piano solo + expressive cello",
+        "Miles Davis late-night jazz trumpet solo + upright bass",
+        "Bach baroque harpsichord solo + violin counterpoint"
     };
-    static int jamGenreIdx = 0; // Jazz default
-    if (ImGui::Combo("Live Style", &jamGenreIdx, kJamGenres, 11)) liveJamReq_.genre = kJamGenres[jamGenreIdx];
+    ImGui::TextDisabled("Examples:");
+    for (int ei = 0; ei < 4; ++ei) {
+        ImGui::SameLine();
+        std::string btn = (ei == 0 ? "Mozart Piano + Beethoven Drums"
+                          : ei == 1 ? "Chopin Piano + Cello"
+                          : ei == 2 ? "Jazz Trumpet + Bass"
+                                    : "Bach Harpsichord + Violin");
+        if (ImGui::SmallButton(btn.c_str())) {
+            std::snprintf(liveJamPromptBuf_, sizeof(liveJamPromptBuf_), "%s", kExamples[ei]);
+            liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false);
+        }
+    }
 
-    float jBpm = static_cast<float>(liveJamReq_.bpm);
-    if (ImGui::SliderFloat("Live BPM", &jBpm, 60.0f, 180.0f)) liveJamReq_.bpm = jBpm;
+    ImGui::Separator();
+    ImGui::SetNextItemWidth(260.0f);
+    ImGui::SliderFloat("Solo Complexity (Musician Virtuosity)", &liveJamComplexity_, 0.1f, 1.0f, "%.2f");
+    flowSameLine(230.0f);
+    ImGui::Checkbox("Use Local GGUF Model", &liveJamUseLlm_);
 
-    static const char* kKeys[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-    ImGui::Combo("Live Key", &liveJamReq_.keyRootPc, kKeys, 12);
-
-    static const char* kScales[] = {"dorian", "minor", "major", "pentatonic_minor", "harmonic_minor", "japanese_hirajoshi"};
-    static int jScIdx = 0; // Dorian default for Jazz
-    if (ImGui::Combo("Live Scale", &jScIdx, kScales, 6)) liveJamReq_.scale = kScales[jScIdx];
-
-    ImGui::SliderInt("Live Instruments", &liveJamReq_.numInstruments, 2, 8);
-    ImGui::SliderFloat("Solo Complexity", &liveJamReq_.melodyComplexity, 0.1f, 1.0f);
-    ImGui::Checkbox("Include Walking/Groove Bass", &liveJamReq_.includeBassline); flowSameLine(180.0f);
-    ImGui::Checkbox("Include Live Drums", &liveJamReq_.includeDrums); flowSameLine(220.0f);
-    ImGui::Checkbox("Use Local GGUF Model for Solo", &liveJamUseLlm_);
+    // Show what the AI autonomously planned from the prompt
+    static const char* kKeyNames[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+    textColoredWrapped(ImVec4(0.65f, 0.88f, 1.0f, 1.0f),
+                       "AI Auto-Director: %s  |  %.0f BPM  |  %s %s  |  Inst 1: %s  +  Inst 2: %s",
+                       liveJamPlan_.style.c_str(), liveJamPlan_.bpm,
+                       kKeyNames[liveJamPlan_.keyRootPc % 12], liveJamPlan_.scale.c_str(),
+                       liveJamPlan_.inst1Name.c_str(), liveJamPlan_.inst2Name.c_str());
 
     ImGui::Separator();
     if (!liveJamActive_) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.65f, 0.35f, 1.0f));
         if (ImGui::Button("START LIVE PERFORMANCE", ImVec2(240, 38))) {
-            liveJamReq_.prompt = liveJamPromptBuf_;
+            liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false);
             liveJamPhraseIdx_ = 0;
             {
                 std::lock_guard<std::mutex> lk(liveJamMtx_);
                 liveJamHasNext_ = false;
             }
-            // Generate and start phrase #1 immediately for instant live audio!
+            // Generate and start phrase #1 immediately for instant live 2-instrument audio!
             MidiSong firstPhrase;
             std::string st;
-            AiComposer::composeLiveJamPhrase(ai, liveJamReq_, liveJamPhraseIdx_++, false, firstPhrase, st);
+            AiComposer::composeLiveJamDuoPhrase(ai, liveJamPlan_, liveJamPromptBuf_, liveJamComplexity_,
+                                                liveJamPhraseIdx_++, false, firstPhrase, st, 8);
             proj.song = std::move(firstPhrase);
             syncSongToAudio(audio, proj.song);
             audio.sequencer().setLoop(false);
@@ -1761,16 +2094,17 @@ void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioPro
         ImGui::PopStyleColor();
         flowSameLine(220.0f);
         if (ImGui::Button("Apply Prompt Edit Now", ImVec2(200, 38))) {
-            liveJamReq_.prompt = liveJamPromptBuf_;
+            liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false);
             std::lock_guard<std::mutex> lk(liveJamMtx_);
-            liveJamHasNext_ = false; // triggers immediate generation of next phrase with updated prompt!
-            setStatus("Updated live prompt — transitioning smoothly on next phrase!");
+            liveJamHasNext_ = false; // triggers immediate generation of next phrase with new AI plan!
+            setStatus("AI updated live jam (" + liveJamPlan_.inst1Name + " + " + liveJamPlan_.inst2Name + ") — transitioning smoothly!");
         }
         ImGui::Separator();
         textColoredWrapped(ImVec4(0.25f, 1.0f, 0.55f, 1.0f),
-                           "LIVE ON AIR: Phrase #%u | Style: %s | %.0f BPM | %s %s",
-                           liveJamPhraseIdx_, liveJamReq_.genre.c_str(), liveJamReq_.bpm,
-                           kKeys[liveJamReq_.keyRootPc % 12], liveJamReq_.scale.c_str());
+                           "LIVE ON AIR: Phrase #%u | %s | %.0f BPM | %s %s | %s + %s",
+                           liveJamPhraseIdx_, liveJamPlan_.style.c_str(), liveJamPlan_.bpm,
+                           kKeyNames[liveJamPlan_.keyRootPc % 12], liveJamPlan_.scale.c_str(),
+                           liveJamPlan_.inst1Name.c_str(), liveJamPlan_.inst2Name.c_str());
     }
 }
 

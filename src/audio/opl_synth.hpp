@@ -23,6 +23,7 @@ public:
     void noteOn(uint8_t ch, uint8_t pitch, uint8_t velocity);
     void noteOff(uint8_t ch, uint8_t pitch);
     void allNotesOff();
+    void allNotesOffChannel(uint8_t ch);
 
     // Renders additive stereo float samples into preallocated L/R buffers (zero allocations)
     void renderAdditive(float* outL, float* outR, int frames);

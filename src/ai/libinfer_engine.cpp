@@ -139,7 +139,7 @@ void LibInferEngine::unloadModel() {
     loaded_.store(false, std::memory_order_release);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(STUDIO_HAS_LIBINFER_DIRECT)
 static std::string escapeShellArg(const std::string& s) {
     std::string out = "\"";
     for (char c : s) {
@@ -150,6 +150,17 @@ static std::string escapeShellArg(const std::string& s) {
     out.push_back('"');
     return out;
 }
+#endif
+
+#ifdef STUDIO_HAS_LIBINFER_DIRECT
+static const char* kJsonObjectGbnf =
+    "root   ::= object\n"
+    "value  ::= object | array | string | number | (\"true\" | \"false\" | \"null\") ws\n"
+    "object ::= \"{\" ws ( string \":\" ws value (\",\" ws string \":\" ws value)* )? \"}\" ws\n"
+    "array  ::= \"[\" ws ( value (\",\" ws value)* )? \"]\" ws\n"
+    "string ::= \"\\\"\" ( [^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4}) )* \"\\\"\" ws\n"
+    "number ::= (\"-\"? ([0-9] | [1-9] [0-9]{0,15})) (\".\" [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws\n"
+    "ws     ::= | \" \" | \"\\n\" [ \\t]{0,20}\n";
 #endif
 
 InferDebugTrace LibInferEngine::lastDebugTrace() const {
@@ -163,7 +174,9 @@ void LibInferEngine::setLastParseNote(const std::string& note) {
 }
 
 InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const std::string& userPrompt,
-                                         const std::function<void(const std::string&)>& onToken) {
+                                         const std::function<void(const std::string&)>& onToken,
+                                         bool enforceJsonGrammar,
+                                         int maxTokensOverride) {
     InferResult res;
     if (!loaded_.load(std::memory_order_acquire)) {
         res.error = "No GGUF model is currently loaded.";
@@ -173,8 +186,17 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
     std::lock_guard<std::mutex> lk(engineMtx_);
     cancel_.store(false, std::memory_order_release);
     auto t0 = std::chrono::steady_clock::now();
+    const int effMaxTokens = (maxTokensOverride > 0) ? maxTokensOverride : activeCfg_.maxTokens;
 
 #ifdef STUDIO_HAS_LIBINFER_DIRECT
+    auto* ctx = static_cast<infer_ctx*>(directCtx_);
+    (void)infer_memory_clear(ctx);
+    if (enforceJsonGrammar) {
+        (void)infer_set_grammar(ctx, kJsonObjectGbnf);
+    } else {
+        (void)infer_set_grammar(ctx, nullptr);
+    }
+
     struct StreamBridge {
         std::string* accum;
         int* tokCount;
@@ -192,25 +214,38 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
         return true;
     };
 
-    std::vector<infer_chat_msg> msgs;
-    if (!systemPrompt.empty()) msgs.push_back({"system", systemPrompt.c_str()});
-    msgs.push_back({"user", userPrompt.c_str()});
-
-    bool ok = infer_generate_chat(static_cast<infer_ctx*>(directCtx_),
-                                  msgs.data(), msgs.size(),
-                                  static_cast<int32_t>(activeCfg_.maxTokens),
-                                  tokenCb, &bridge);
+    bool ok = false;
+    if (systemPrompt.empty()) {
+        ok = infer_generate_completion(ctx, userPrompt.c_str(), static_cast<int32_t>(effMaxTokens), tokenCb, &bridge);
+    } else {
+        std::vector<infer_chat_msg> msgs;
+        msgs.push_back({"system", systemPrompt.c_str()});
+        msgs.push_back({"user", userPrompt.c_str()});
+        ok = infer_generate_chat(ctx, msgs.data(), msgs.size(),
+                                 static_cast<int32_t>(effMaxTokens),
+                                 tokenCb, &bridge);
+        // Fallback to raw completion if model has no chat template
+        if (!ok && res.text.empty() && !cancel_.load(std::memory_order_acquire)) {
+            (void)infer_memory_clear(ctx);
+            std::string raw = systemPrompt + "\n\nUser: " + userPrompt + "\nAssistant:\n";
+            ok = infer_generate_completion(ctx, raw.c_str(), static_cast<int32_t>(effMaxTokens), tokenCb, &bridge);
+        }
+    }
+    if (enforceJsonGrammar) {
+        (void)infer_set_grammar(ctx, nullptr);
+    }
     res.success = (ok && !res.text.empty() && !cancel_.load(std::memory_order_acquire));
     if (!res.success) {
         if (cancel_.load(std::memory_order_acquire)) {
             res.error = "AI generation cancelled.";
         } else {
             char errBuf[512] = {};
-            infer_get_last_error(static_cast<infer_ctx*>(directCtx_), errBuf, sizeof(errBuf));
+            infer_get_last_error(ctx, errBuf, sizeof(errBuf));
             res.error = errBuf[0] ? errBuf : "libinfer generation failed.";
         }
     }
 #else
+    (void)enforceJsonGrammar;
     if (!fs::exists(activeCfg_.inferCliPath)) {
         res.error = "infer_cli executable not found at: " + activeCfg_.inferCliPath +
                     ". Build codeboxqc/libinfer or enable STUDIO_ENABLE_LIBINFER=ON.";
@@ -224,7 +259,7 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
         << " -s " << escapeShellArg(systemPrompt)
         << " -p " << escapeShellArg(userPrompt)
         << " -c " << activeCfg_.contextLength
-        << " -n " << activeCfg_.maxTokens
+        << " -n " << effMaxTokens
         << " -ngl " << activeCfg_.gpuLayers
         << " --temp " << activeCfg_.temperature;
     FILE* pipe = _popen(cmd.str().c_str(), "r");
@@ -264,7 +299,7 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
     }
     argStrs.push_back("-p"); argStrs.push_back(userPrompt);
     argStrs.push_back("-c"); argStrs.push_back(std::to_string(activeCfg_.contextLength));
-    argStrs.push_back("-n"); argStrs.push_back(std::to_string(activeCfg_.maxTokens));
+    argStrs.push_back("-n"); argStrs.push_back(std::to_string(effMaxTokens));
     argStrs.push_back("-ngl"); argStrs.push_back(std::to_string(activeCfg_.gpuLayers));
     argStrs.push_back("--temp"); argStrs.push_back(std::to_string(activeCfg_.temperature));
     std::vector<char*> argv;
@@ -401,8 +436,21 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
     double elapsed = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     res.tokensPerSec = static_cast<double>(res.tokensGenerated) / elapsed;
     lastTps_.store(res.tokensPerSec, std::memory_order_relaxed);
-#ifndef STUDIO_HAS_LIBINFER_DIRECT
-#ifndef _WIN32
+#ifdef STUDIO_HAS_LIBINFER_DIRECT
+    {
+        std::lock_guard<std::mutex> dlk(debugMtx_);
+        lastTrace_.hasRun = true;
+        lastTrace_.command = "[libinfer in-memory] " + activeMeta_.fileName + (enforceJsonGrammar ? " [JSON-GBNF]" : "");
+        lastTrace_.modelPath = activeCfg_.modelPath;
+        lastTrace_.stdoutText = res.text;
+        lastTrace_.stderrText.clear();
+        lastTrace_.error = res.error;
+        lastTrace_.parseNote.clear();
+        lastTrace_.exitCode = res.success ? 0 : 1;
+        lastTrace_.elapsedSec = elapsed;
+        lastTrace_.tokensGenerated = res.tokensGenerated;
+    }
+#elif !defined(_WIN32)
     {
         std::lock_guard<std::mutex> dlk(debugMtx_);
         lastTrace_.hasRun = true;
@@ -416,7 +464,6 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
         lastTrace_.elapsedSec = elapsed;
         lastTrace_.tokensGenerated = res.tokensGenerated;
     }
-#endif
 #endif
     return res;
 }

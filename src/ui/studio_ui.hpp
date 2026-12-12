@@ -41,9 +41,12 @@ public:
                 double nowSec, float dpiScale);
 
     void syncSongToAudio(AudioEngine& audio, const MidiSong& song);
+    void syncSongLive(AudioEngine& audio, const MidiSong& song);
 
 private:
     void setStatus(const std::string& msg);
+    void rescanSoundFonts(const AudioEngine& audio);
+    bool rebuildCustomSoundFont(AudioEngine& audio, std::string& statusOut);
     void syncPianoToSongInstrument(AudioEngine& audio, VirtualPiano& piano, const MidiSong& song);
     void openMidiFileDialog(bool autoPlayAfterLoad = false);
     void pumpPendingMidiDialog(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& project);
@@ -57,8 +60,8 @@ private:
     void renderVirtualPianoSection(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& proj, double nowSec);
     void renderNoteTraining(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& proj, double nowSec);
     void renderMidiEditor(AudioEngine& audio, StudioProject& proj);
-    void renderInstrumentLibrary(AudioEngine& audio, StudioProject& proj);
-    void renderAiInstrumentLab(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
+    void renderInstrumentLibrary(AudioEngine& audio, VirtualPiano& piano, StudioProject& proj);
+    void renderAiInstrumentLab(AudioEngine& audio, LibInferEngine& ai, VirtualPiano& piano, StudioProject& proj);
     void renderAiMidiAnalyzer(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
     void renderModelManager(ModelManager& models, LibInferEngine& ai);
     void renderAudioSettings(AudioEngine& audio, StudioProject& proj);
@@ -117,6 +120,14 @@ private:
     OplPatch labOpl_{};
     CustomSynthPreset labSynth_{};
     int libSelectedProgram_ = 0;
+    int libEngineFilter_ = 0; // 0=All, 1=FluidSynth/SF2, 2=AdLib OPL3, 3=Custom Synth
+    int libSelectedKind_ = 0; // 0=GM Fluid, 1=GM OPL, 2=GM Custom, 3=User Custom, 4=User OPL, 5=SF2 Preset
+    int libSelectedIndex_ = 0;
+    char libSearchBuf_[128] = "";
+    std::string pianoActiveInstrumentLabel_ = "Acoustic Grand Piano";
+    std::vector<SoundFontFileInfo> availableSoundFonts_;
+    std::vector<Sf2PresetInfo> loadedSf2Presets_;
+    int selectedSf2Idx_ = -1;
 
     // Ear training & music theory state
     EarTrainingQuestion earQ_{};
@@ -143,13 +154,15 @@ private:
     int audioSrIdx_ = 1; // 48000
     int audioBufIdx_ = 2; // 512
 
-    // Menu 12: Live AI Jam continuous performance state
+    // Menu 12: Live AI Jam continuous performance state (AI chooses style, BPM, key, scale & 2 instruments from prompt!)
     bool liveJamActive_ = false;
     bool liveJamUseLlm_ = true;
     bool liveJamFetchingNext_ = false;
     bool liveJamHasNext_ = false;
     uint32_t liveJamPhraseIdx_ = 0;
-    char liveJamPromptBuf_[1024] = "Smooth late-night jazz quartet performance with walking upright bass, warm Rhodes chords, swing ride cymbal, and expressive alto sax solo.";
+    float liveJamComplexity_ = 0.78f;
+    char liveJamPromptBuf_[1024] = "Mozart style piano solo + Beethoven on drums";
+    LiveJamPlan liveJamPlan_{};
     CompositionRequest liveJamReq_{};
     std::mutex liveJamMtx_;
     MidiSong liveJamNextPhrase_{};

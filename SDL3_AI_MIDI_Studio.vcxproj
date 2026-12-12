@@ -67,6 +67,7 @@
     <ClCompile Include="src\composer\ai_composer.cpp" />
     <ClCompile Include="src\effects\audio_effects.cpp" />
     <ClCompile Include="src\instruments\instrument_bank.cpp" />
+    <ClCompile Include="src\instruments\sf2_writer.cpp" />
     <ClCompile Include="src\midi\midi_file.cpp" />
     <ClCompile Include="src\midi\midi_hardware.cpp" />
     <ClCompile Include="src\midi\midi_sequencer.cpp" />
@@ -91,6 +92,7 @@
     <ClInclude Include="src\composer\ai_composer.hpp" />
     <ClInclude Include="src\effects\audio_effects.hpp" />
     <ClInclude Include="src\instruments\instrument_bank.hpp" />
+    <ClInclude Include="src\instruments\sf2_writer.hpp" />
     <ClInclude Include="src\midi\midi_file.hpp" />
     <ClInclude Include="src\midi\midi_hardware.hpp" />
     <ClInclude Include="src\midi\midi_sequencer.hpp" />

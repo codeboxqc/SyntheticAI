@@ -197,7 +197,10 @@ void VirtualPiano::renderImGui(AudioEngine& audio, const NoteByNoteTrainer& trai
     int eIdx = static_cast<int>(engine);
     ImGui::SetNextItemWidth(135);
     if (ImGui::Combo("Engine##vp", &eIdx, engNames, 3)) {
+        SynthEngineType oldEng = engine;
+        audio.sendChannelNotesOff(oldEng, channel);
         engine = static_cast<SynthEngineType>(eIdx);
+        audio.clearChannelOverride(channel);
         audio.sendProgramChange(engine, channel, gmProgram);
     }
     ImGui::SameLine();
@@ -205,6 +208,7 @@ void VirtualPiano::renderImGui(AudioEngine& audio, const NoteByNoteTrainer& trai
     ImGui::SetNextItemWidth(200);
     if (ImGui::Combo("GM Instrument##vp", &progI, gmInstrumentNames().data(), 128)) {
         gmProgram = static_cast<uint8_t>(progI);
+        audio.clearChannelOverride(channel);
         audio.sendProgramChange(engine, channel, gmProgram);
     }
     ImGui::SameLine();

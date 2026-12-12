@@ -15,10 +15,190 @@ namespace studio {
 namespace {
 
 std::string extractJsonObject(const std::string& text) {
-    auto s = text.find('{');
-    auto e = text.rfind('}');
-    if (s == std::string::npos || e == std::string::npos || e <= s) return {};
-    return text.substr(s, e - s + 1);
+    // Brace-balanced extractor: finds the first complete {...} JSON object even if extra text follows
+    size_t start = text.find('{');
+    while (start != std::string::npos) {
+        int depth = 0;
+        bool inStr = false;
+        bool esc = false;
+        for (size_t i = start; i < text.size(); ++i) {
+            char c = text[i];
+            if (inStr) {
+                if (esc) { esc = false; continue; }
+                if (c == '\\') { esc = true; continue; }
+                if (c == '"') inStr = false;
+            } else {
+                if (c == '"') { inStr = true; continue; }
+                if (c == '{') depth++;
+                else if (c == '}') {
+                    depth--;
+                    if (depth == 0) return text.substr(start, i - start + 1);
+                }
+            }
+        }
+        start = text.find('{', start + 1);
+    }
+    return {};
+}
+
+std::string toLowerCopy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+int parseKeyNameToPc(const std::string& k) {
+    std::string u = k;
+    while (!u.empty() && u.front() == ' ') u.erase(u.begin());
+    if (u.empty()) return 0;
+    char l = static_cast<char>(std::toupper(static_cast<unsigned char>(u[0])));
+    int base = 0;
+    switch (l) {
+        case 'C': base = 0; break; case 'D': base = 2; break; case 'E': base = 4; break;
+        case 'F': base = 5; break; case 'G': base = 7; break; case 'A': base = 9; break;
+        case 'B': base = 11; break; default: return 0;
+    }
+    if (u.size() > 1) {
+        if (u[1] == '#') base = (base + 1) % 12;
+        else if (u[1] == 'b' || u[1] == 'B') base = (base + 11) % 12;
+    }
+    return base;
+}
+
+bool matchInstrumentKeyword(const std::string& textLow, uint8_t& outProg, bool& outIsDrums, std::string& outName) {
+    outIsDrums = false;
+    struct Kw { const char* word; uint8_t prog; bool drums; const char* label; };
+    static constexpr Kw kTable[] = {
+        {"drum", 0, true, "Orchestral / Live Drums"},
+        {"percussion", 0, true, "Orchestral Percussion"},
+        {"timpani", 47, false, "Timpani"},
+        {"harpsichord", 6, false, "Harpsichord"},
+        {"electric piano", 4, false, "Electric Piano 1"},
+        {"rhodes", 4, false, "Electric Piano 1"},
+        {"grand piano", 0, false, "Acoustic Grand Piano"},
+        {"piano", 0, false, "Acoustic Grand Piano"},
+        {"organ", 19, false, "Church Organ"},
+        {"accordion", 21, false, "Accordion"},
+        {"harmonica", 22, false, "Harmonica"},
+        {"nylon guitar", 24, false, "Acoustic Guitar (nylon)"},
+        {"acoustic guitar", 25, false, "Acoustic Guitar (steel)"},
+        {"jazz guitar", 26, false, "Electric Guitar (jazz)"},
+        {"electric guitar", 29, false, "Overdriven Guitar"},
+        {"distortion guitar", 30, false, "Distortion Guitar"},
+        {"guitar", 25, false, "Acoustic Guitar (steel)"},
+        {"upright bass", 32, false, "Acoustic Bass"},
+        {"acoustic bass", 32, false, "Acoustic Bass"},
+        {"synth bass", 38, false, "Synth Bass 1"},
+        {"bass", 33, false, "Electric Bass (finger)"},
+        {"violin", 40, false, "Violin"},
+        {"viola", 41, false, "Viola"},
+        {"cello", 42, false, "Cello"},
+        {"contrabass", 43, false, "Contrabass"},
+        {"harp", 46, false, "Orchestral Harp"},
+        {"strings", 48, false, "String Ensemble 1"},
+        {"choir", 52, false, "Choir Aahs"},
+        {"trumpet", 56, false, "Trumpet"},
+        {"trombone", 57, false, "Trombone"},
+        {"tuba", 58, false, "Tuba"},
+        {"french horn", 60, false, "French Horn"},
+        {"horn", 60, false, "French Horn"},
+        {"brass", 61, false, "Brass Section"},
+        {"alto sax", 65, false, "Alto Sax"},
+        {"tenor sax", 66, false, "Tenor Sax"},
+        {"sax", 65, false, "Alto Sax"},
+        {"oboe", 68, false, "Oboe"},
+        {"bassoon", 70, false, "Bassoon"},
+        {"clarinet", 71, false, "Clarinet"},
+        {"flute", 73, false, "Flute"},
+        {"pan flute", 75, false, "Pan Flute"},
+        {"synth lead", 81, false, "Lead 2 (sawtooth)"},
+        {"lead", 81, false, "Lead 2 (sawtooth)"},
+        {"pad", 89, false, "Pad 2 (warm)"},
+        {"synth", 81, false, "Lead 2 (sawtooth)"},
+        {"sitar", 104, false, "Sitar"},
+        {"banjo", 105, false, "Banjo"},
+        {"koto", 107, false, "Koto"},
+        {"bell", 14, false, "Tubular Bells"},
+        {"marimba", 12, false, "Marimba"},
+        {"vibraphone", 11, false, "Vibraphone"},
+        {"celesta", 8, false, "Celesta"}
+    };
+    for (const auto& kw : kTable) {
+        if (textLow.find(kw.word) != std::string::npos) {
+            outProg = kw.prog;
+            outIsDrums = kw.drums;
+            outName = kw.label;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string deriveCleanInstrumentName(const std::string& prompt) {
+    std::string low = toLowerCopy(prompt);
+    std::string adj;
+    if (low.find("warm") != std::string::npos) adj = "Warm";
+    else if (low.find("dream") != std::string::npos || low.find("ethereal") != std::string::npos) adj = "Dreamy";
+    else if (low.find("crystal") != std::string::npos || low.find("glass") != std::string::npos || low.find("shimmer") != std::string::npos) adj = "Crystal";
+    else if (low.find("vintage") != std::string::npos || low.find("retro") != std::string::npos) adj = "Vintage";
+    else if (low.find("dark") != std::string::npos || low.find("deep") != std::string::npos) adj = "Deep";
+    else if (low.find("cyber") != std::string::npos || low.find("future") != std::string::npos || low.find("neon") != std::string::npos) adj = "Neon";
+    else if (low.find("8-bit") != std::string::npos || low.find("chiptune") != std::string::npos) adj = "8-Bit";
+    else if (low.find("epic") != std::string::npos || low.find("orchestral") != std::string::npos) adj = "Grand";
+    else if (low.find("soft") != std::string::npos || low.find("gentle") != std::string::npos) adj = "Velvet";
+    else if (low.find("bright") != std::string::npos) adj = "Radiant";
+    else if (low.find("acid") != std::string::npos || low.find("funk") != std::string::npos) adj = "Analog";
+    else adj = "Studio";
+
+    std::string noun = "Synth";
+    if (low.find("electric piano") != std::string::npos || low.find("rhodes") != std::string::npos) noun = "Rhodes EP";
+    else if (low.find("harpsichord") != std::string::npos) noun = "Harpsichord";
+    else if (low.find("piano") != std::string::npos) noun = "Piano";
+    else if (low.find("organ") != std::string::npos) noun = "Organ";
+    else if (low.find("bell") != std::string::npos || low.find("chime") != std::string::npos || low.find("celesta") != std::string::npos) noun = "Bell";
+    else if (low.find("harp") != std::string::npos) noun = "Harp";
+    else if (low.find("pluck") != std::string::npos || low.find("koto") != std::string::npos) noun = "Pluck";
+    else if (low.find("guitar") != std::string::npos) noun = "Guitar";
+    else if (low.find("bass") != std::string::npos) noun = "Bass";
+    else if (low.find("violin") != std::string::npos) noun = "Violin";
+    else if (low.find("cello") != std::string::npos) noun = "Cello";
+    else if (low.find("string") != std::string::npos) noun = "Strings";
+    else if (low.find("brass") != std::string::npos || low.find("horn") != std::string::npos || low.find("trumpet") != std::string::npos) noun = "Brass";
+    else if (low.find("flute") != std::string::npos || low.find("wind") != std::string::npos) noun = "Flute";
+    else if (low.find("choir") != std::string::npos || low.find("voice") != std::string::npos) noun = "Choir";
+    else if (low.find("pad") != std::string::npos || low.find("ambient") != std::string::npos) noun = "Pad";
+    else if (low.find("lead") != std::string::npos) noun = "Lead";
+    else if (low.find("chiptune") != std::string::npos || low.find("8-bit") != std::string::npos) noun = "Chip Lead";
+    else if (low.find("marimba") != std::string::npos || low.find("mallet") != std::string::npos) noun = "Marimba";
+
+    return adj + " " + noun;
+}
+
+int parseOscWaveJson(const json& j, const char* key, int fallback) {
+    if (!j.contains(key)) return fallback;
+    const auto& v = j[key];
+    if (v.is_number()) return std::clamp(static_cast<int>(std::llround(v.get<double>())), 0, 5);
+    if (v.is_string()) {
+        std::string s = toLowerCopy(v.get<std::string>());
+        if (s.find("sin") != std::string::npos) return 0;
+        if (s.find("tri") != std::string::npos) return 1;
+        if (s.find("saw") != std::string::npos) return 2;
+        if (s.find("sqr") != std::string::npos || s.find("squ") != std::string::npos) return 3;
+        if (s.find("pul") != std::string::npos) return 4;
+        if (s.find("noi") != std::string::npos) return 5;
+    }
+    return fallback;
+}
+
+float jsonFloat(const json& j, const char* key, float fallback) {
+    if (!j.contains(key)) return fallback;
+    if (j[key].is_number()) return static_cast<float>(j[key].get<double>());
+    return fallback;
+}
+
+int jsonInt(const json& j, const char* key, int fallback) {
+    if (!j.contains(key)) return fallback;
+    if (j[key].is_number()) return static_cast<int>(std::llround(j[key].get<double>()));
+    return fallback;
 }
 
 std::vector<std::vector<int>> parseProgressionDegrees(const std::string& prog, bool isMinor) {
@@ -541,7 +721,7 @@ bool AiComposer::composeSong(LibInferEngine& ai, const CompositionRequest& req,
                << ", chords: " << req.chordProgression << ". Request: " << req.prompt;
         }
 
-        auto r = ai.generateSync(sys, up.str());
+        auto r = ai.generateSync(sys, up.str(), nullptr, /*enforceJsonGrammar=*/!specialist);
         std::string parseErr;
         if (r.success && !specialist && parseStructuredSongJson(r.text, req, outSong, parseErr)) {
             usedLocalLlm = true;
@@ -575,45 +755,450 @@ bool AiComposer::composeSong(LibInferEngine& ai, const CompositionRequest& req,
     return true;
 }
 
-bool AiComposer::composeLiveJamPhrase(LibInferEngine& ai, const CompositionRequest& req,
-                                      uint32_t phraseIndex, bool useLocalLlm,
-                                      MidiSong& outPhrase, std::string& statusMsg) {
-    CompositionRequest sub = req;
-    sub.durationBars = std::clamp(req.durationBars, 4, 8);
-    sub.useIntro = false;
-    sub.useVerse = true;
-    sub.useChorus = (phraseIndex % 2 == 1);
-    sub.useBridge = false;
-    sub.useOutro = false;
+LiveJamPlan AiComposer::planLiveJamFromPrompt(LibInferEngine& ai, const std::string& prompt, bool allowLlm) {
+    LiveJamPlan plan;
+    std::string low = toLowerCopy(prompt);
 
-    // Build rich genre/jazz backing band first so the live jam never drops rhythm or harmony
-    MidiSong backing = buildTheorySong(sub, phraseIndex * 7919u + 1337u);
-    backing.title = "Live Jam #" + std::to_string(phraseIndex + 1) + " — " + req.genre;
+    // 1. Style, BPM, Key, Scale, Chord Progression inference from prompt keywords
+    bool isMozart    = low.find("mozart") != std::string::npos || low.find("mozard") != std::string::npos;
+    bool isBeethoven = low.find("beethoven") != std::string::npos || low.find("betoven") != std::string::npos;
+    bool isChopin    = low.find("chopin") != std::string::npos || low.find("nocturne") != std::string::npos;
+    bool isBach      = low.find("bach") != std::string::npos || low.find("baroque") != std::string::npos || low.find("vivaldi") != std::string::npos;
+    bool isClassical = isMozart || isBeethoven || isChopin || isBach || low.find("classical") != std::string::npos || low.find("sonata") != std::string::npos;
+    bool isJazz      = low.find("jazz") != std::string::npos || low.find("swing") != std::string::npos || low.find("miles") != std::string::npos;
+    bool isBlues     = low.find("blues") != std::string::npos;
+    bool isRock      = low.find("rock") != std::string::npos || low.find("metal") != std::string::npos;
+    bool isLofi      = low.find("lo-fi") != std::string::npos || low.find("lofi") != std::string::npos || low.find("chill") != std::string::npos;
+    bool isDisco     = low.find("disco") != std::string::npos || low.find("funk") != std::string::npos;
+    bool isAnime     = low.find("anime") != std::string::npos || low.find("ost") != std::string::npos || low.find("emotional") != std::string::npos;
+    bool isSynth     = low.find("synthwave") != std::string::npos || low.find("cyber") != std::string::npos || low.find("electronic") != std::string::npos;
 
-    if (useLocalLlm && ai.isModelLoaded()) {
-        MidiSong llmLead;
-        std::string msg;
-        bool used = false;
-        CompositionRequest llmReq = sub;
-        llmReq.prompt = req.prompt + " (live phrase #" + std::to_string(phraseIndex + 1) + ")";
-        if (composeSong(ai, llmReq, llmLead, msg, used) && used && !llmLead.tracks.empty() && !llmLead.tracks[0].notes.empty()) {
-            // Splice AI's live-improvised lead melody over the tight live backing ensemble!
-            if (!backing.tracks.empty()) {
-                llmLead.tracks[0].channel = backing.tracks[0].channel;
-                llmLead.tracks[0].program = backing.tracks[0].program;
-                llmLead.tracks[0].engine = backing.tracks[0].engine;
-                llmLead.tracks[0].name = "Live AI Solo (" + std::string(gmInstrumentNames()[backing.tracks[0].program & 0x7F]) + ")";
-                backing.tracks[0] = std::move(llmLead.tracks[0]);
+    if (isMozart && isBeethoven) {
+        plan.style = "Mozart Classical Allegro + Beethoven Symphonic";
+        plan.bpm = 132.0; plan.keyRootPc = 2; plan.scale = "major"; // D major
+        plan.chordProgression = "I - V - vi - IV - ii - V - I - V";
+    } else if (isMozart) {
+        plan.style = "Mozart Classical Allegro";
+        plan.bpm = 134.0; plan.keyRootPc = 0; plan.scale = "major"; // C major
+        plan.chordProgression = "I - IV - V - I - vi - ii - V - I";
+    } else if (isBeethoven) {
+        plan.style = "Beethoven Dramatic Classical";
+        plan.bpm = 124.0; plan.keyRootPc = 0; plan.scale = "harmonic_minor"; // C minor
+        plan.chordProgression = "i - V - i - iv - VI - V - i - V";
+    } else if (isChopin) {
+        plan.style = "Chopin Romantic Nocturne";
+        plan.bpm = 84.0; plan.keyRootPc = 3; plan.scale = "minor"; // Eb/D# minor
+        plan.chordProgression = "i - iv - VII - III - VI - ii - V - i";
+    } else if (isBach) {
+        plan.style = "Baroque Counterpoint";
+        plan.bpm = 118.0; plan.keyRootPc = 2; plan.scale = "harmonic_minor"; // D minor
+        plan.chordProgression = "i - iv - V - i - VI - ii - V - i";
+    } else if (isClassical) {
+        plan.style = "Classical Concert";
+        plan.bpm = 120.0; plan.keyRootPc = 7; plan.scale = "major"; // G major
+        plan.chordProgression = "I - V - vi - iii - IV - I - IV - V";
+    } else if (isJazz) {
+        plan.style = "Modern Jazz Duo";
+        plan.bpm = 116.0; plan.keyRootPc = 5; plan.scale = "dorian";
+        plan.chordProgression = "ii7 - V7 - Imaj7 - vi7";
+    } else if (isBlues) {
+        plan.style = "Expressive Blues";
+        plan.bpm = 96.0; plan.keyRootPc = 9; plan.scale = "pentatonic_minor";
+        plan.chordProgression = "i - i - iv - i - V - iv - i - V";
+    } else if (isRock) {
+        plan.style = "Energetic Rock";
+        plan.bpm = 136.0; plan.keyRootPc = 4; plan.scale = "minor";
+        plan.chordProgression = "i - VII - VI - V";
+    } else if (isLofi) {
+        plan.style = "Lo-Fi Chill Groove";
+        plan.bpm = 82.0; plan.keyRootPc = 5; plan.scale = "dorian";
+        plan.chordProgression = "ii7 - V7 - Imaj7 - IVmaj7";
+    } else if (isDisco) {
+        plan.style = "Funk / Disco Groove";
+        plan.bpm = 122.0; plan.keyRootPc = 9; plan.scale = "dorian";
+        plan.chordProgression = "i - IV - i - VII";
+    } else if (isSynth) {
+        plan.style = "Neon Synthwave";
+        plan.bpm = 118.0; plan.keyRootPc = 9; plan.scale = "minor";
+        plan.chordProgression = "i - VI - III - VII";
+    } else if (isAnime) {
+        plan.style = "Emotional Anime OST";
+        plan.bpm = 108.0; plan.keyRootPc = 9; plan.scale = "minor";
+        plan.chordProgression = "VI - VII - i - III";
+    } else {
+        plan.style = "Expressive Concert Duo";
+        plan.bpm = 118.0; plan.keyRootPc = 0; plan.scale = "major";
+        plan.chordProgression = "I - V - vi - IV";
+    }
+
+    // 2. Parse 2 instruments from the prompt (split on "+", " and ", " with ", "&")
+    std::string part1 = low, part2;
+    size_t splitPos = low.find('+');
+    if (splitPos == std::string::npos) splitPos = low.find(" with ");
+    if (splitPos == std::string::npos) splitPos = low.find(" and ");
+    if (splitPos == std::string::npos) splitPos = low.find('&');
+    if (splitPos != std::string::npos) {
+        part1 = low.substr(0, splitPos);
+        part2 = low.substr(splitPos + 1);
+    }
+
+    uint8_t p1 = 0, p2 = 0;
+    bool d1 = false, d2 = false;
+    std::string n1, n2;
+    bool got1 = matchInstrumentKeyword(part1, p1, d1, n1);
+    bool got2 = !part2.empty() && matchInstrumentKeyword(part2, p2, d2, n2);
+
+    if (!got1 && !got2) {
+        // Check whole prompt for any single instrument, then pair smartly
+        if (matchInstrumentKeyword(low, p1, d1, n1)) got1 = true;
+    }
+    if (got1) {
+        plan.inst1Program = p1; plan.inst1IsDrums = d1; plan.inst1Name = n1;
+    } else if (isJazz) {
+        plan.inst1Program = 65; plan.inst1IsDrums = false; plan.inst1Name = "Alto Sax";
+    } else if (isRock) {
+        plan.inst1Program = 29; plan.inst1IsDrums = false; plan.inst1Name = "Overdriven Guitar";
+    } else {
+        plan.inst1Program = 0; plan.inst1IsDrums = false; plan.inst1Name = "Acoustic Grand Piano";
+    }
+
+    if (got2) {
+        plan.inst2Program = p2; plan.inst2IsDrums = d2; plan.inst2Name = n2;
+    } else if (low.find("drum") != std::string::npos || low.find("beat") != std::string::npos) {
+        plan.inst2Program = 0; plan.inst2IsDrums = true; plan.inst2Name = isClassical ? "Symphonic Drums" : "Live Drum Kit";
+    } else if (isJazz) {
+        plan.inst2Program = 32; plan.inst2IsDrums = false; plan.inst2Name = "Acoustic Bass";
+    } else if (isClassical) {
+        plan.inst2Program = 42; plan.inst2IsDrums = false; plan.inst2Name = "Cello";
+    } else {
+        plan.inst2Program = 0; plan.inst2IsDrums = true; plan.inst2Name = "Live Drum Kit";
+    }
+
+    // If user put drums first and melodic second (e.g. "drums + piano"), put melodic in Inst 1 and drums in Inst 2
+    if (plan.inst1IsDrums && !plan.inst2IsDrums) {
+        std::swap(plan.inst1Program, plan.inst2Program);
+        std::swap(plan.inst1IsDrums, plan.inst2IsDrums);
+        std::swap(plan.inst1Name, plan.inst2Name);
+    }
+
+    // 3. Optional local chat GGUF refinement (fast single JSON call with grammar enforcement)
+    if (allowLlm && ai.isModelLoaded() && !isMidiTokenSpecialistModel(ai.activeMeta())) {
+        std::string sys =
+            "You are a concert music director. Output ONLY a JSON object picking the style, tempo, key, scale, "
+            "chords, and 2 instruments (GM program 0-127 or drums=true) for a live 2-instrument jam.\n"
+            "Example: {\"style\":\"Mozart Classical Allegro\",\"bpm\":132,\"key\":\"D\",\"scale\":\"major\","
+            "\"chords\":\"I - V - vi - IV\",\"inst1_name\":\"Acoustic Grand Piano\",\"inst1_program\":0,\"inst1_drums\":false,"
+            "\"inst2_name\":\"Beethoven Symphonic Drums\",\"inst2_program\":0,\"inst2_drums\":true}";
+        auto r = ai.generateSync(sys, "Plan a live 2-instrument performance for: " + prompt, nullptr, true, 220);
+        std::string js = extractJsonObject(r.text);
+        if (r.success && !js.empty()) {
+            try {
+                json j = json::parse(js);
+                plan.style = j.value("style", plan.style);
+                plan.bpm = std::clamp(static_cast<double>(jsonFloat(j, "bpm", static_cast<float>(plan.bpm))), 56.0, 192.0);
+                if (j.contains("key") && j["key"].is_string()) plan.keyRootPc = parseKeyNameToPc(j["key"].get<std::string>());
+                if (j.contains("scale") && j["scale"].is_string()) {
+                    std::string sc = toLowerCopy(j["scale"].get<std::string>());
+                    if (sc.find("harmonic") != std::string::npos) plan.scale = "harmonic_minor";
+                    else if (sc.find("dorian") != std::string::npos) plan.scale = "dorian";
+                    else if (sc.find("pentatonic") != std::string::npos) plan.scale = "pentatonic_minor";
+                    else if (sc.find("minor") != std::string::npos) plan.scale = "minor";
+                    else plan.scale = "major";
+                }
+                if (j.contains("chords") && j["chords"].is_string() && !j["chords"].get<std::string>().empty())
+                    plan.chordProgression = j["chords"].get<std::string>();
+                // Respect explicit instruments parsed from prompt, or adopt LLM's choices if not explicitly forced
+                if (!got1) {
+                    plan.inst1Program = static_cast<uint8_t>(std::clamp(jsonInt(j, "inst1_program", plan.inst1Program), 0, 127));
+                    plan.inst1IsDrums = j.value("inst1_drums", plan.inst1IsDrums);
+                    plan.inst1Name = j.value("inst1_name", std::string(gmInstrumentNames()[plan.inst1Program]));
+                }
+                if (!got2) {
+                    plan.inst2Program = static_cast<uint8_t>(std::clamp(jsonInt(j, "inst2_program", plan.inst2Program), 0, 127));
+                    plan.inst2IsDrums = j.value("inst2_drums", plan.inst2IsDrums);
+                    plan.inst2Name = j.value("inst2_name", plan.inst2IsDrums ? std::string("Live Drums") : std::string(gmInstrumentNames()[plan.inst2Program]));
+                }
+                plan.plannedByLlm = true;
+            } catch (...) {}
+        }
+    }
+    return plan;
+}
+
+bool AiComposer::composeLiveJamDuoPhrase(LibInferEngine& ai, const LiveJamPlan& plan,
+                                         const std::string& prompt, float soloComplexity,
+                                         uint32_t phraseIndex, bool useLocalLlm,
+                                         MidiSong& outPhrase, std::string& statusMsg,
+                                         int barsOverride) {
+    const int totalBars = std::clamp(barsOverride, 4, 8);
+    const float comp = std::clamp(soloComplexity, 0.1f, 1.0f);
+    const std::string sLow = toLowerCopy(plan.style + " " + prompt);
+    const bool isMozart    = sLow.find("mozart") != std::string::npos || sLow.find("mozard") != std::string::npos;
+    const bool isBeethoven = sLow.find("beethoven") != std::string::npos || sLow.find("betoven") != std::string::npos;
+    const bool isClassical = isMozart || isBeethoven || sLow.find("classical") != std::string::npos ||
+                             sLow.find("chopin") != std::string::npos || sLow.find("bach") != std::string::npos ||
+                             sLow.find("baroque") != std::string::npos;
+    const bool isJazz      = sLow.find("jazz") != std::string::npos || sLow.find("swing") != std::string::npos;
+    const bool isMinor     = (plan.scale.find("minor") != std::string::npos || plan.scale == "dorian");
+
+    MidiSong song;
+    song.title = "Live AI Jam #" + std::to_string(phraseIndex + 1) + " — " + plan.style;
+    song.ppq = 480;
+    song.tempoMap = {{0, TempoEvent::bpmToUspq(plan.bpm)}};
+    song.timeSigs = {{0, 4, 4}};
+    song.keySigs = {{0, 0, isMinor}};
+
+    const uint64_t tBeat = song.ppq;
+    const uint64_t tBar = tBeat * 4;
+    auto chords = parseProgressionDegrees(plan.chordProgression, isMinor);
+
+    // Strictly 2 Tracks: Track 0 = Solo/Lead Instrument 1, Track 1 = Partner Instrument 2 (or Drums Ch 9)
+    MidiTrack tr1;
+    tr1.name = plan.inst1Name + " (Lead Solo)";
+    tr1.channel = plan.inst1IsDrums ? 9 : 0;
+    tr1.program = plan.inst1Program;
+    tr1.engine = plan.inst1IsDrums ? SynthEngineType::AdLibOPL : SynthEngineType::FluidSynth;
+    tr1.volume = 0.94f;
+
+    MidiTrack tr2;
+    tr2.name = plan.inst2Name + (plan.inst2IsDrums ? " (Live Ch 10)" : " (Partner)");
+    tr2.channel = plan.inst2IsDrums ? 9 : 1;
+    tr2.program = plan.inst2Program;
+    tr2.engine = plan.inst2IsDrums ? SynthEngineType::AdLibOPL : SynthEngineType::FluidSynth;
+    tr2.volume = plan.inst2IsDrums ? 0.84f : 0.78f;
+
+    uint32_t seed = 2166136261u ^ (phraseIndex * 2654435761u + 97u);
+    for (char c : prompt) seed = (seed ^ static_cast<uint8_t>(c)) * 16777619u;
+    auto nextRand = [&]() -> uint32_t { seed = seed * 1664525u + 1013904223u; return seed; };
+
+    auto scalePitch = [&](int rawPitch, int lo, int hi) -> uint8_t {
+        return MusicTheory::snapPitchToScale(static_cast<uint8_t>(std::clamp(rawPitch, lo, hi)), plan.keyRootPc, plan.scale);
+    };
+
+    const bool inst1IsKeyboard = (!plan.inst1IsDrums && (plan.inst1Program <= 7 || plan.inst1Program == 19 || plan.inst1Program == 46));
+    int curLeadPitch = 72 + plan.keyRootPc; // Start bright around C5-E5 for concert projection
+
+    for (int bar = 0; bar < totalBars; ++bar) {
+        const auto& ch = chords[(bar + static_cast<int>(phraseIndex * 2)) % chords.size()];
+        const uint64_t barTick = static_cast<uint64_t>(bar) * tBar;
+        const bool isCadenceBar = (bar == totalBars - 1) || (bar == totalBars / 2 - 1);
+        const bool isClimax = (bar >= totalBars / 2 && bar < totalBars - 1);
+
+        // --- TRACK 1: Virtuoso Solo / Lead (with Left-Hand Alberti accompaniment if solo piano!) ---
+        if (inst1IsKeyboard && isClassical) {
+            // Classic Mozart Alberti Bass pattern in Left Hand (root - fifth - third - fifth)
+            uint8_t bassRoot  = static_cast<uint8_t>(std::clamp(48 + plan.keyRootPc + (ch[0] % 12), 40, 58));
+            uint8_t bassThird = static_cast<uint8_t>(std::clamp(48 + plan.keyRootPc + (ch[std::min<size_t>(1, ch.size() - 1)] % 12), 43, 62));
+            uint8_t bassFifth = static_cast<uint8_t>(std::clamp(48 + plan.keyRootPc + (ch.back() % 12), 46, 65));
+            if (bassThird <= bassRoot) bassThird += 12;
+            if (bassFifth <= bassThird) bassFifth += 12;
+            uint8_t alberti[4] = {bassRoot, bassFifth, bassThird, bassFifth};
+            int lhSteps = (comp > 0.45f) ? 8 : 4;
+            uint64_t lhStepT = tBar / static_cast<uint64_t>(lhSteps);
+            for (int s = 0; s < lhSteps; ++s) {
+                uint8_t vel = static_cast<uint8_t>((s % 4 == 0 ? 78 : 60) + (isClimax ? 8 : 0));
+                tr1.notes.push_back({song.allocateNoteId(), barTick + s * lhStepT, lhStepT - 25,
+                                     tr1.channel, alberti[s % 4], vel, false});
             }
-            outPhrase = std::move(backing);
-            statusMsg = "Live Jam Phrase #" + std::to_string(phraseIndex + 1) + " (Local AI + Ensemble)";
-            return true;
+        }
+
+        // Right-hand / Main Solo Phrasing — scales smoothly from lyrical melody to sparkling 16th-note runs!
+        int subdiv = (comp >= 0.72f) ? 4 : ((comp >= 0.38f) ? 2 : 1); // 16ths / 8ths / quarters
+        int steps = 4 * subdiv;
+        uint64_t stepT = tBar / static_cast<uint64_t>(steps);
+
+        // Pick a coherent bar motif style: 0 = scalar run, 1 = broken chord arpeggio, 2 = lyrical turn/trill
+        int motif = static_cast<int>((bar + phraseIndex + (nextRand() % 2)) % 3);
+        int runDir = ((bar + phraseIndex) % 2 == 0) ? 1 : -1;
+
+        for (int s = 0; s < steps; ++s) {
+            uint64_t t = barTick + static_cast<uint64_t>(s) * stepT;
+            if (isJazz && subdiv == 2 && (s % 2 == 1)) t += stepT / 6; // Tasteful swing feel
+
+            // On cadence bar, land on a strong resolving tonic/chord tone on beat 3 and breathe on beat 4
+            if (isCadenceBar && s >= (steps * 3) / 4) continue;
+            if (isCadenceBar && s == steps / 2) {
+                uint8_t resolveP = scalePitch(72 + plan.keyRootPc + ch[0], 60, 88);
+                tr1.notes.push_back({song.allocateNoteId(), t, tBeat * 2 - 30, tr1.channel, resolveP, 108, false});
+                curLeadPitch = resolveP;
+                break;
+            }
+
+            // Phrase breathing rests (fewer rests when high complexity)
+            if (s > 0 && (s % subdiv != 0) && (nextRand() % 100) < static_cast<uint32_t>(38 - comp * 28.0f)) continue;
+
+            int nextP = curLeadPitch;
+            if (s == 0) {
+                // Strong downbeat chord tone anchor
+                int ct = ch[nextRand() % ch.size()];
+                nextP = 72 + plan.keyRootPc + ct + (isClimax ? 5 : 0);
+                while (nextP > 88) nextP -= 12;
+                while (nextP < 64) nextP += 12;
+                nextP = scalePitch(nextP, 62, 88);
+            } else if (motif == 0) {
+                // Mozart-style stepwise scalar run with gentle turn-arounds
+                int stepSemi = runDir * ((nextRand() % 3 == 0) ? 2 : 1);
+                if (curLeadPitch > 85) runDir = -1;
+                if (curLeadPitch < 65) runDir = 1;
+                nextP = scalePitch(curLeadPitch + stepSemi * 2, 62, 89);
+                if (nextP == curLeadPitch) nextP = scalePitch(curLeadPitch + runDir * 3, 62, 89);
+            } else if (motif == 1) {
+                // Sparkling broken-chord arpeggio across chord tones + octave leap
+                int octShift = (s / std::max(1, static_cast<int>(ch.size()))) % 2 == 1 ? 12 : 0;
+                nextP = scalePitch(60 + plan.keyRootPc + ch[s % ch.size()] + octShift, 60, 90);
+            } else {
+                // Expressive turn / trill / syncopated melody
+                if (isClassical && subdiv >= 4 && (s % 4 == 1 || s % 4 == 2)) {
+                    // Classical upper-neighbor trill/mordent ornament!
+                    nextP = scalePitch(curLeadPitch + ((s % 2 == 1) ? 2 : -1), 62, 88);
+                } else {
+                    int delta = static_cast<int>(nextRand() % 5) - 2;
+                    nextP = scalePitch(curLeadPitch + delta * 2, 62, 88);
+                }
+            }
+            curLeadPitch = nextP;
+
+            // Dynamic musical phrasing arch (crescendo towards beat 3, expressive accents on downbeats)
+            double arch = std::sin(3.14159265 * (static_cast<double>(s) / std::max(1, steps)));
+            int vel = static_cast<int>(82 + arch * 22 + (s % subdiv == 0 ? 10 : 0) + (isClimax ? 8 : 0));
+            uint64_t dur = std::max<uint64_t>(75, stepT - (isClassical ? 18 : 12));
+            tr1.notes.push_back({song.allocateNoteId(), t, dur, tr1.channel,
+                                 static_cast<uint8_t>(std::clamp(nextP, 55, 93)),
+                                 static_cast<uint8_t>(std::clamp(vel, 55, 124)), false});
+        }
+
+        // --- TRACK 2: Partner Instrument OR Beethoven / Style-Matched Live Drums ---
+        if (plan.inst2IsDrums) {
+            if (isBeethoven || isClassical) {
+                // Beethoven-inspired dramatic symphonic drumming:
+                // Heroic fate-motif accents (short-short-short-LONG on beat 1/3), crisp snare rolls, climax crashes!
+                bool fateBar = (bar % 2 == 0);
+                // Deep thunderous bass drum / timpani-feel pulse
+                tr2.notes.push_back({song.allocateNoteId(), barTick, 150, 9, 36, static_cast<uint8_t>(isClimax ? 118 : 106), false});
+                tr2.notes.push_back({song.allocateNoteId(), barTick + tBeat * 2, 150, 9, 36, 102, false});
+                if (fateBar) {
+                    // Dramatic Beethoven 3-eighth pickup + accent (da-da-da-DUM!)
+                    uint64_t pickupBase = barTick + tBeat * 2 + tBeat / 2;
+                    tr2.notes.push_back({song.allocateNoteId(), pickupBase, 90, 9, 38, 86, false});
+                    tr2.notes.push_back({song.allocateNoteId(), pickupBase + tBeat / 2, 90, 9, 38, 94, false});
+                    tr2.notes.push_back({song.allocateNoteId(), pickupBase + tBeat, 90, 9, 38, 104, false});
+                } else {
+                    // Crisp orchestral march snare backbeat + rhythmic subdivisions
+                    tr2.notes.push_back({song.allocateNoteId(), barTick + tBeat, 110, 9, 38, 96, false});
+                    tr2.notes.push_back({song.allocateNoteId(), barTick + tBeat * 3, 110, 9, 38, 100, false});
+                }
+                // High-complexity 16th snare crescendo roll into cadence/next phrase!
+                if (isCadenceBar && comp >= 0.4f) {
+                    int rollHits = (comp >= 0.7f) ? 8 : 4;
+                    uint64_t rollStep = (tBeat * 2) / static_cast<uint64_t>(rollHits);
+                    for (int r = 0; r < rollHits; ++r) {
+                        uint8_t rv = static_cast<uint8_t>(64 + (r * 54) / std::max(1, rollHits - 1));
+                        tr2.notes.push_back({song.allocateNoteId(), barTick + tBeat * 2 + r * rollStep,
+                                             std::max<uint64_t>(55, rollStep - 10), 9, 38, rv, false});
+                    }
+                }
+                // Subtle ride/hi-hat articulation + dramatic crash cymbal on bar 1 & climax
+                for (int b = 0; b < 4; ++b) {
+                    tr2.notes.push_back({song.allocateNoteId(), barTick + b * tBeat, 85, 9, 42, static_cast<uint8_t>(b == 0 ? 78 : 62), false});
+                    if (comp >= 0.55f) {
+                        tr2.notes.push_back({song.allocateNoteId(), barTick + b * tBeat + tBeat / 2, 75, 9, 42, 54, false});
+                    }
+                }
+                if (bar == 0 || (isClimax && bar == totalBars / 2)) {
+                    tr2.notes.push_back({song.allocateNoteId(), barTick, 240, 9, 49, 102, false}); // Crash cymbal
+                }
+            } else if (isJazz) {
+                for (int b = 0; b < 4; ++b) {
+                    uint64_t bt = barTick + b * tBeat;
+                    tr2.notes.push_back({song.allocateNoteId(), bt, 110, 9, 51, 80, false});
+                    if (b == 1 || b == 3) {
+                        tr2.notes.push_back({song.allocateNoteId(), bt + (tBeat * 2) / 3, 90, 9, 51, 68, false});
+                        tr2.notes.push_back({song.allocateNoteId(), bt, 95, 9, 44, 72, false});
+                        if (comp > 0.5f) tr2.notes.push_back({song.allocateNoteId(), bt + tBeat / 3, 80, 9, 38, 62, false});
+                    }
+                    if (b == 0) tr2.notes.push_back({song.allocateNoteId(), bt, 110, 9, 36, 86, false});
+                }
+            } else {
+                for (int b = 0; b < 4; ++b) {
+                    uint64_t bt = barTick + b * tBeat;
+                    if (b == 0 || b == 2) tr2.notes.push_back({song.allocateNoteId(), bt, 120, 9, 36, 108, false});
+                    if (b == 1 || b == 3) tr2.notes.push_back({song.allocateNoteId(), bt, 120, 9, 38, 100, false});
+                    tr2.notes.push_back({song.allocateNoteId(), bt, 85, 9, 42, 76, false});
+                    tr2.notes.push_back({song.allocateNoteId(), bt + tBeat / 2, 85, 9, 42, 66, false});
+                }
+            }
+        } else {
+            // Melodic Partner Instrument 2 (Bass / Cello / Strings / Guitar / Harpsichord / etc.)
+            bool isBassRange = (plan.inst2Program >= 32 && plan.inst2Program <= 43);
+            int baseOct = isBassRange ? 36 : 48;
+            for (int b = 0; b < 4; ++b) {
+                uint8_t np = scalePitch(baseOct + plan.keyRootPc + ch[b % ch.size()], 32, 72);
+                uint64_t dur = (isBassRange || isJazz) ? (tBeat - 25) : (tBeat * 2 - 25);
+                if (!isBassRange && !isJazz && (b % 2 == 1)) continue;
+                tr2.notes.push_back({song.allocateNoteId(), barTick + b * tBeat, dur, tr2.channel, np,
+                                     static_cast<uint8_t>(b == 0 ? 92 : 78), false});
+            }
         }
     }
 
-    outPhrase = std::move(backing);
-    statusMsg = "Live Jam Phrase #" + std::to_string(phraseIndex + 1) + " (" + req.genre + " Live Improv)";
+    // Optional local GGUF improvisation splice on Track 1 (preserving exact 2 instruments, key, scale & style!)
+    bool usedLlm = false;
+    if (useLocalLlm && ai.isModelLoaded()) {
+        CompositionRequest llmReq;
+        llmReq.prompt = prompt + " (live phrase #" + std::to_string(phraseIndex + 1) +
+                        ", soloist: " + plan.inst1Name + ", complexity " + std::to_string(static_cast<int>(comp * 100)) + "%)";
+        llmReq.genre = plan.style;
+        llmReq.bpm = plan.bpm;
+        llmReq.keyRootPc = plan.keyRootPc;
+        llmReq.scale = plan.scale;
+        llmReq.durationBars = totalBars;
+        llmReq.gmPrograms = {plan.inst1Program};
+        llmReq.chordProgression = plan.chordProgression;
+
+        MidiSong llmSolo;
+        std::string msg;
+        if (composeSong(ai, llmReq, llmSolo, msg, usedLlm) && usedLlm && !llmSolo.tracks.empty() && llmSolo.tracks[0].notes.size() >= 6) {
+            // Keep AI solo notes cleanly clamped to phrase duration & track 1's exact channel/program
+            MidiTrack mergedSolo = tr1;
+            if (!inst1IsKeyboard || !isClassical) mergedSolo.notes.clear();
+            else {
+                // Preserve left-hand classical Alberti bass (<60) and replace right-hand solo with LLM solo!
+                mergedSolo.notes.erase(
+                    std::remove_if(mergedSolo.notes.begin(), mergedSolo.notes.end(),
+                                   [](const MidiNote& n) { return n.pitch >= 60; }),
+                    mergedSolo.notes.end());
+            }
+            const uint64_t maxTicks = static_cast<uint64_t>(totalBars) * tBar;
+            for (auto n : llmSolo.tracks[0].notes) {
+                if (n.startTick >= maxTicks) continue;
+                n.id = song.allocateNoteId();
+                n.channel = tr1.channel;
+                if (inst1IsKeyboard && isClassical && n.pitch < 60) n.pitch = static_cast<uint8_t>(std::min(90, n.pitch + 12));
+                mergedSolo.notes.push_back(n);
+            }
+            std::sort(mergedSolo.notes.begin(), mergedSolo.notes.end(),
+                      [](const MidiNote& a, const MidiNote& b) { return a.startTick < b.startTick; });
+            tr1 = std::move(mergedSolo);
+        }
+    }
+
+    song.tracks.push_back(std::move(tr1));
+    song.tracks.push_back(std::move(tr2));
+    outPhrase = std::move(song);
+    statusMsg = "Live #" + std::to_string(phraseIndex + 1) + " | " + plan.style + " | " +
+                plan.inst1Name + " + " + plan.inst2Name + (usedLlm ? " (Local AI)" : "");
     return true;
+}
+
+bool AiComposer::composeLiveJamPhrase(LibInferEngine& ai, const CompositionRequest& req,
+                                      uint32_t phraseIndex, bool useLocalLlm,
+                                      MidiSong& outPhrase, std::string& statusMsg) {
+    LiveJamPlan plan = planLiveJamFromPrompt(ai, req.prompt, false);
+    plan.bpm = req.bpm;
+    plan.keyRootPc = req.keyRootPc;
+    plan.scale = req.scale;
+    return composeLiveJamDuoPhrase(ai, plan, req.prompt, req.melodyComplexity, phraseIndex, useLocalLlm,
+                                   outPhrase, statusMsg, std::clamp(req.durationBars, 4, 8));
 }
 
 bool AiComposer::regenerateSection(LibInferEngine& ai, const CompositionRequest& req,
@@ -862,86 +1447,146 @@ bool AiComposer::designInstrument(LibInferEngine& ai, const std::string& prompt,
                                   OplPatch& outOpl, CustomSynthPreset& outSynth,
                                   std::string& statusMsg, bool& usedLocalLlm) {
     usedLocalLlm = false;
-    std::string low = prompt;
-    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string low = toLowerCopy(prompt);
 
-    // Start from musically tuned baseline derived from prompt keywords
+    // Deterministic prompt hash for organic micro-variation across distinct prompts
+    uint32_t ph = 2166136261u;
+    for (char c : low) ph = (ph ^ static_cast<uint8_t>(c)) * 16777619u;
+    auto hash01 = [&](uint32_t salt) -> float {
+        uint32_t x = (ph ^ (salt * 2654435761u)) * 1664525u + 1013904223u;
+        return static_cast<float>(x & 0xFFFFu) / 65535.0f;
+    };
+
     outSynth = CustomSynthPreset{};
     outOpl = OplPatch{};
-    outSynth.name = prompt.substr(0, std::min<size_t>(28, prompt.size()));
+    outSynth.name = deriveCleanInstrumentName(prompt);
     outOpl.name = "OPL " + outSynth.name;
 
-    if (low.find("8-bit") != std::string::npos || low.find("chiptune") != std::string::npos || low.find("game") != std::string::npos) {
-        outSynth.osc1Wave = OscWave::Pulse; outSynth.osc2Wave = OscWave::Square; outSynth.osc2Semitone = 12;
-        outSynth.attackSec = 0.002f; outSynth.decaySec = 0.18f; outSynth.sustainLevel = 0.65f; outSynth.releaseSec = 0.08f;
-        outSynth.filterCutoffHz = 7200.0f;
+    if (low.find("8-bit") != std::string::npos || low.find("chiptune") != std::string::npos || low.find("arcade") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Pulse; outSynth.osc2Wave = OscWave::Square; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.35f;
+        outSynth.attackSec = 0.002f; outSynth.decaySec = 0.16f; outSynth.sustainLevel = 0.65f; outSynth.releaseSec = 0.08f;
+        outSynth.filterCutoffHz = 7800.0f; outSynth.filterResonance = 0.15f;
         outOpl.mod = {2, 14, 15, 6, 4, 8, 6, 0, false, false, true, false};
         outOpl.car = {1, 0,  15, 4, 3, 8, 6, 0, false, false, true, false};
         outOpl.feedback = 5;
+    } else if (low.find("bell") != std::string::npos || low.find("chime") != std::string::npos || low.find("celesta") != std::string::npos || low.find("crystal") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Sine; outSynth.osc2Wave = OscWave::Triangle; outSynth.osc2Semitone = 19; outSynth.osc2Mix = 0.42f; outSynth.osc2DetuneCents = 4.5f;
+        outSynth.attackSec = 0.003f; outSynth.decaySec = 1.15f; outSynth.sustainLevel = 0.08f; outSynth.releaseSec = 1.10f;
+        outSynth.filterCutoffHz = 6800.0f; outSynth.filterResonance = 0.18f; outSynth.lfoRateHz = 5.2f; outSynth.lfoPitchDepth = 0.03f;
+        outOpl.mod = {7, 20, 15, 7, 11, 5, 0, 1, false, true, false, true};
+        outOpl.car = {1, 0,  15, 4, 12, 4, 0, 0, false, false, false, true};
+        outOpl.feedback = 1;
     } else if (low.find("bass") != std::string::npos) {
-        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Square; outSynth.osc2Semitone = -12;
-        outSynth.filterCutoffHz = 920.0f; outSynth.filterResonance = 0.45f; outSynth.filterEnvAmount = 0.7f;
-        outSynth.attackSec = 0.006f; outSynth.decaySec = 0.25f; outSynth.sustainLevel = 0.6f; outSynth.releaseSec = 0.15f;
+        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Square; outSynth.osc2Semitone = -12; outSynth.osc2Mix = 0.52f;
+        outSynth.filterCutoffHz = 860.0f + hash01(1) * 420.0f; outSynth.filterResonance = 0.42f; outSynth.filterEnvAmount = 0.72f;
+        outSynth.attackSec = 0.006f; outSynth.decaySec = 0.28f; outSynth.sustainLevel = 0.58f; outSynth.releaseSec = 0.16f;
         outOpl.mod = {1, 10, 15, 7, 5, 7, 1, 0, false, false, true, false};
         outOpl.car = {1, 0,  15, 5, 3, 7, 0, 0, false, false, true, false};
         outOpl.feedback = 6;
-    } else if (low.find("brass") != std::string::npos || low.find("orchestral") != std::string::npos) {
-        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Pulse; outSynth.osc2DetuneCents = 11.0f; outSynth.osc2Semitone = 0;
-        outSynth.attackSec = 0.055f; outSynth.decaySec = 0.25f; outSynth.sustainLevel = 0.82f; outSynth.releaseSec = 0.22f;
-        outSynth.filterCutoffHz = 2400.0f; outSynth.filterEnvAmount = 0.72f;
+    } else if (low.find("organ") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Square; outSynth.osc2Wave = OscWave::Sine; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.45f;
+        outSynth.attackSec = 0.012f; outSynth.decaySec = 0.08f; outSynth.sustainLevel = 0.92f; outSynth.releaseSec = 0.10f;
+        outSynth.filterCutoffHz = 3600.0f; outSynth.lfoRateHz = 5.8f; outSynth.lfoPitchDepth = 0.05f;
+        outOpl.mod = {2, 16, 14, 2, 2, 7, 1, 0, false, true, true, false};
+        outOpl.car = {1, 0,  14, 1, 1, 7, 1, 0, false, true, true, false};
+        outOpl.additive = true; outOpl.feedback = 3;
+    } else if (low.find("brass") != std::string::npos || low.find("horn") != std::string::npos || low.find("trumpet") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Pulse; outSynth.osc2DetuneCents = 10.0f; outSynth.osc2Semitone = 0; outSynth.osc2Mix = 0.45f;
+        outSynth.attackSec = 0.052f; outSynth.decaySec = 0.25f; outSynth.sustainLevel = 0.82f; outSynth.releaseSec = 0.22f;
+        outSynth.filterCutoffHz = 2400.0f; outSynth.filterEnvAmount = 0.72f; outSynth.filterResonance = 0.24f;
         outOpl.mod = {1, 12, 10, 3, 3, 6, 2, 0, false, true, true, false};
         outOpl.car = {1, 0,  11, 2, 2, 6, 1, 0, false, false, true, false};
         outOpl.feedback = 6;
-    } else if (low.find("piano") != std::string::npos || low.find("vintage") != std::string::npos) {
-        outSynth.osc1Wave = OscWave::Sine; outSynth.osc2Wave = OscWave::Triangle; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.3f;
-        outSynth.attackSec = 0.004f; outSynth.decaySec = 0.75f; outSynth.sustainLevel = 0.25f; outSynth.releaseSec = 0.45f;
-        outSynth.filterCutoffHz = 3400.0f; outSynth.lfoRateHz = 4.2f; outSynth.lfoPitchDepth = 0.04f;
+    } else if (low.find("string") != std::string::npos || low.find("violin") != std::string::npos || low.find("cello") != std::string::npos || low.find("choir") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Triangle; outSynth.osc2DetuneCents = 13.0f; outSynth.osc2Mix = 0.48f;
+        outSynth.attackSec = 0.20f; outSynth.decaySec = 0.35f; outSynth.sustainLevel = 0.86f; outSynth.releaseSec = 0.65f;
+        outSynth.filterCutoffHz = 2850.0f; outSynth.lfoRateHz = 5.0f; outSynth.lfoPitchDepth = 0.10f;
+        outOpl.mod = {1, 18, 6, 2, 2, 5, 2, 0, true, true, true, false};
+        outOpl.car = {1, 0,  6, 2, 1, 5, 1, 0, false, true, true, false};
+        outOpl.feedback = 5;
+    } else if (low.find("flute") != std::string::npos || low.find("wind") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Sine; outSynth.osc2Wave = OscWave::Triangle; outSynth.osc2Mix = 0.25f;
+        outSynth.attackSec = 0.055f; outSynth.decaySec = 0.20f; outSynth.sustainLevel = 0.85f; outSynth.releaseSec = 0.24f;
+        outSynth.filterCutoffHz = 3600.0f; outSynth.lfoRateHz = 5.4f; outSynth.lfoPitchDepth = 0.08f;
+        outOpl.mod = {3, 28, 10, 3, 2, 6, 0, 0, false, true, true, false};
+        outOpl.car = {1, 0,  10, 2, 1, 6, 0, 0, true, true, true, false};
+        outOpl.feedback = 2;
+    } else if (low.find("guitar") != std::string::npos || low.find("harp") != std::string::npos || low.find("pluck") != std::string::npos || low.find("koto") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Triangle; outSynth.osc2Wave = OscWave::Pulse; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.32f;
+        outSynth.attackSec = 0.003f; outSynth.decaySec = 0.55f; outSynth.sustainLevel = 0.14f; outSynth.releaseSec = 0.35f;
+        outSynth.filterCutoffHz = 3900.0f; outSynth.filterEnvAmount = 0.45f;
+        outOpl.mod = {3, 16, 15, 8, 10, 7, 2, 1, false, false, false, true};
+        outOpl.car = {1, 0,  15, 5, 10, 6, 1, 0, false, false, false, true};
+        outOpl.feedback = 5;
+    } else if (low.find("piano") != std::string::npos || low.find("rhodes") != std::string::npos || low.find("vintage") != std::string::npos || low.find("harpsichord") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Triangle; outSynth.osc2Wave = OscWave::Sine; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.28f; outSynth.osc2DetuneCents = 2.5f;
+        outSynth.attackSec = 0.004f; outSynth.decaySec = 0.80f; outSynth.sustainLevel = 0.26f; outSynth.releaseSec = 0.48f;
+        outSynth.filterCutoffHz = 3400.0f + hash01(2) * 800.0f; outSynth.filterEnvAmount = 0.38f;
+        outSynth.lfoRateHz = 4.2f; outSynth.lfoPitchDepth = 0.03f;
         outOpl.mod = {4, 24, 15, 6, 9, 5, 0, 1, false, true, false, true};
         outOpl.car = {1, 0,  15, 4, 7, 5, 0, 0, false, true, false, true};
         outOpl.feedback = 2;
-    } else { // Futuristic anime synth / pad
-        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Saw; outSynth.osc2DetuneCents = 16.0f; outSynth.osc2Semitone = 12;
-        outSynth.attackSec = 0.03f; outSynth.decaySec = 0.4f; outSynth.sustainLevel = 0.78f; outSynth.releaseSec = 0.55f;
-        outSynth.filterCutoffHz = 4600.0f; outSynth.filterResonance = 0.42f; outSynth.lfoFilterDepth = 0.25f;
+    } else if (low.find("pad") != std::string::npos || low.find("dream") != std::string::npos || low.find("ambient") != std::string::npos) {
+        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Triangle; outSynth.osc2DetuneCents = 16.0f; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.45f;
+        outSynth.attackSec = 0.32f; outSynth.decaySec = 0.55f; outSynth.sustainLevel = 0.84f; outSynth.releaseSec = 0.95f;
+        outSynth.filterCutoffHz = 2100.0f + hash01(3) * 900.0f; outSynth.filterResonance = 0.28f; outSynth.lfoRateHz = 1.4f; outSynth.lfoFilterDepth = 0.35f;
+        outOpl.mod = {2, 18, 6, 2, 2, 4, 3, 0, true, true, true, false};
+        outOpl.car = {1, 0,  6, 2, 1, 4, 0, 0, true, true, true, false};
+        outOpl.feedback = 3;
+    } else {
+        outSynth.osc1Wave = OscWave::Saw; outSynth.osc2Wave = OscWave::Saw; outSynth.osc2DetuneCents = 12.0f + hash01(4) * 10.0f; outSynth.osc2Semitone = 12; outSynth.osc2Mix = 0.42f;
+        outSynth.attackSec = 0.015f; outSynth.decaySec = 0.38f; outSynth.sustainLevel = 0.72f; outSynth.releaseSec = 0.42f;
+        outSynth.filterCutoffHz = 3800.0f + hash01(5) * 2200.0f; outSynth.filterResonance = 0.34f; outSynth.lfoFilterDepth = 0.22f;
         outOpl.mod = {2, 16, 13, 4, 3, 5, 3, 0, true, true, true, false};
         outOpl.car = {1, 0,  13, 3, 2, 5, 2, 0, false, true, true, false};
         outOpl.feedback = 5;
     }
 
-    if (ai.isModelLoaded()) {
+    // Use local chat/general GGUF LLM with strict JSON GBNF grammar (skip MIDI-token-only models which emit note numbers)
+    if (ai.isModelLoaded() && !isMidiTokenSpecialistModel(ai.activeMeta())) {
         std::string sys =
-            "You are a DSP synth & Yamaha OPL3 patch designer. Output ONLY JSON: "
-            "{\"name\":\"...\",\"osc1\":0-5,\"osc2\":0-5,\"osc2Mix\":0-1,\"detune\":0-35,\"attack\":0.002-1.0,"
-            "\"decay\":0.05-2.0,\"sustain\":0-1,\"release\":0.05-2.5,\"cutoff\":150-12000,\"resonance\":0-0.85,"
-            "\"opl_mod_mult\":0-15,\"opl_mod_tl\":0-63,\"opl_car_wave\":0-7,\"opl_fb\":0-7}";
-        auto r = ai.generateSync(sys, "Design playable synthesizer parameters for: " + prompt);
+            "You are a DSP synthesizer and Yamaha OPL3 patch designer. Output ONLY a single valid JSON object "
+            "(no markdown, no explanation). osc1/osc2 integers: 0=Sine, 1=Triangle, 2=Saw, 3=Square, 4=Pulse, 5=Noise.\n"
+            "Example output:\n"
+            "{\"name\":\"Velvet Rhodes Bell\",\"osc1\":1,\"osc2\":0,\"osc2Mix\":0.32,\"detune\":4.5,\"attack\":0.005,"
+            "\"decay\":0.75,\"sustain\":0.28,\"release\":0.45,\"cutoff\":3600,\"resonance\":0.15,"
+            "\"opl_mod_mult\":4,\"opl_mod_tl\":22,\"opl_car_wave\":0,\"opl_fb\":2}";
+        auto r = ai.generateSync(sys, "Design a unique playable instrument with a short creative name for: " + prompt,
+                                 nullptr, /*enforceJsonGrammar=*/true, /*maxTokensOverride=*/256);
         std::string js = extractJsonObject(r.text);
         if (r.success && !js.empty()) {
             try {
                 json j = json::parse(js);
-                outSynth.name = j.value("name", outSynth.name);
+                if (j.contains("name") && j["name"].is_string() && !j["name"].get<std::string>().empty()) {
+                    outSynth.name = j["name"].get<std::string>().substr(0, 32);
+                }
                 outOpl.name = "OPL " + outSynth.name;
-                outSynth.osc1Wave = static_cast<OscWave>(std::clamp(j.value("osc1", (int)outSynth.osc1Wave), 0, 5));
-                outSynth.osc2Wave = static_cast<OscWave>(std::clamp(j.value("osc2", (int)outSynth.osc2Wave), 0, 5));
-                outSynth.osc2Mix = std::clamp(j.value("osc2Mix", outSynth.osc2Mix), 0.0f, 1.0f);
-                outSynth.osc2DetuneCents = std::clamp(j.value("detune", outSynth.osc2DetuneCents), -40.0f, 40.0f);
-                outSynth.attackSec = std::clamp(j.value("attack", outSynth.attackSec), 0.002f, 2.0f);
-                outSynth.decaySec = std::clamp(j.value("decay", outSynth.decaySec), 0.02f, 3.0f);
-                outSynth.sustainLevel = std::clamp(j.value("sustain", outSynth.sustainLevel), 0.0f, 1.0f);
-                outSynth.releaseSec = std::clamp(j.value("release", outSynth.releaseSec), 0.02f, 4.0f);
-                outSynth.filterCutoffHz = std::clamp(j.value("cutoff", outSynth.filterCutoffHz), 120.0f, 15000.0f);
-                outSynth.filterResonance = std::clamp(j.value("resonance", outSynth.filterResonance), 0.0f, 0.88f);
-                outOpl.mod.mult = static_cast<uint8_t>(std::clamp(j.value("opl_mod_mult", (int)outOpl.mod.mult), 0, 15));
-                outOpl.mod.tl = static_cast<uint8_t>(std::clamp(j.value("opl_mod_tl", (int)outOpl.mod.tl), 0, 63));
-                outOpl.car.waveform = static_cast<uint8_t>(std::clamp(j.value("opl_car_wave", (int)outOpl.car.waveform), 0, 7));
-                outOpl.feedback = static_cast<uint8_t>(std::clamp(j.value("opl_fb", (int)outOpl.feedback), 0, 7));
+                outSynth.osc1Wave = static_cast<OscWave>(parseOscWaveJson(j, "osc1", static_cast<int>(outSynth.osc1Wave)));
+                outSynth.osc2Wave = static_cast<OscWave>(parseOscWaveJson(j, "osc2", static_cast<int>(outSynth.osc2Wave)));
+                outSynth.osc2Mix = std::clamp(jsonFloat(j, "osc2Mix", outSynth.osc2Mix), 0.0f, 1.0f);
+                outSynth.osc2DetuneCents = std::clamp(jsonFloat(j, "detune", outSynth.osc2DetuneCents), -40.0f, 40.0f);
+                outSynth.attackSec = std::clamp(jsonFloat(j, "attack", outSynth.attackSec), 0.002f, 2.0f);
+                outSynth.decaySec = std::clamp(jsonFloat(j, "decay", outSynth.decaySec), 0.02f, 3.0f);
+                outSynth.sustainLevel = std::clamp(jsonFloat(j, "sustain", outSynth.sustainLevel), 0.0f, 1.0f);
+                outSynth.releaseSec = std::clamp(jsonFloat(j, "release", outSynth.releaseSec), 0.02f, 4.0f);
+                outSynth.filterCutoffHz = std::clamp(jsonFloat(j, "cutoff", outSynth.filterCutoffHz), 120.0f, 15000.0f);
+                outSynth.filterResonance = std::clamp(jsonFloat(j, "resonance", outSynth.filterResonance), 0.0f, 0.88f);
+                outOpl.mod.mult = static_cast<uint8_t>(std::clamp(jsonInt(j, "opl_mod_mult", outOpl.mod.mult), 0, 15));
+                outOpl.mod.tl = static_cast<uint8_t>(std::clamp(jsonInt(j, "opl_mod_tl", outOpl.mod.tl), 0, 63));
+                outOpl.car.waveform = static_cast<uint8_t>(std::clamp(jsonInt(j, "opl_car_wave", outOpl.car.waveform), 0, 7));
+                outOpl.feedback = static_cast<uint8_t>(std::clamp(jsonInt(j, "opl_fb", outOpl.feedback), 0, 7));
                 usedLocalLlm = true;
-                statusMsg = "Synthesizer & OPL3 patch generated by local GGUF model!";
+                ai.setLastParseNote("Parsed AI instrument JSON successfully: " + outSynth.name);
+                statusMsg = outSynth.name + " (AI GGUF — ready to play on piano!)";
                 return true;
-            } catch (...) {}
+            } catch (const std::exception& ex) {
+                ai.setLastParseNote(std::string("Instrument JSON parse warning: ") + ex.what());
+            }
+        } else {
+            ai.setLastParseNote("LLM instrument output fallback: " + (r.error.empty() ? std::string("no JSON returned") : r.error));
         }
     }
-    statusMsg = "Generated valid OPL3 & Subtractive Synth patch (Parametric Designer Fallback — load GGUF for LLM sound design).";
+    statusMsg = outSynth.name + " (ready to play on piano!)";
     return true;
 }
 
