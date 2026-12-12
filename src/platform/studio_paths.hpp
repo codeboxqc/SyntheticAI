@@ -45,7 +45,12 @@ struct StudioPaths {
                 r / "bin" / exeName,
                 r / "third_party" / "libinfer" / "build" / exeName,
                 r / "third_party" / "libinfer" / "build" / "Release" / exeName,
-                r / "third_party" / "libinfer" / "build" / "bin" / exeName
+                r / "third_party" / "libinfer" / "build" / "bin" / exeName,
+                r / "third_party" / "libinfer" / "build" / "bin" / "Release" / exeName,
+                r / "third_party" / "libinfer" / "build" / "windows-vs2022" / "Release" / exeName,
+                r / "third_party" / "libinfer" / "build" / "windows-vs2022" / "bin" / "Release" / exeName,
+                r / "third_party" / "libinfer" / "build" / "linux-release" / exeName,
+                r / "third_party" / "libinfer" / "build" / "macos-release" / exeName
             };
             for (const auto& c : cands) {
                 if (std::filesystem::exists(c, ec) && std::filesystem::is_regular_file(c, ec)) {
@@ -88,27 +93,17 @@ struct StudioPaths {
         if (p.exeDir.has_parent_path() && p.exeDir.parent_path().has_parent_path())
             addRoot(p.exeDir.parent_path().parent_path());
 
-        // Prefer a root that actually contains downloaded GGUF models, then one containing config/studio_config.json
+        // Prefer a root containing config/studio_config.json or CMakeLists.txt for shared data/config
         p.dataRoot = p.exeDir;
-        bool picked = false;
         for (const auto& r : candidateRoots) {
-            if (dirHasGguf(r / "models")) {
+            if (fs::exists(r / "config" / "studio_config.json", ec) || fs::exists(r / "CMakeLists.txt", ec)) {
                 p.dataRoot = r;
-                picked = true;
                 break;
             }
         }
-        if (!picked) {
-            for (const auto& r : candidateRoots) {
-                if (fs::exists(r / "config" / "studio_config.json", ec) || fs::exists(r / "CMakeLists.txt", ec)) {
-                    p.dataRoot = r;
-                    picked = true;
-                    break;
-                }
-            }
-        }
 
-        p.modelsDir      = p.dataRoot / "models";
+        // Models MUST always live in <exeDir>/models on every platform for download, load, and run
+        p.modelsDir      = p.exeDir / "models";
         p.soundsDir      = p.dataRoot / "sounds";
         p.instrumentsDir = p.dataRoot / "instruments";
         p.projectsDir    = p.dataRoot / "projects";
@@ -120,19 +115,8 @@ struct StudioPaths {
             fs::create_directories(d, ec);
         }
 
-        // Scan models/ in ALL candidate roots (exeDir/models, dataRoot/models, cwd/models, etc.) so models are never missed
-        auto addModelDir = [&](const fs::path& d) {
-            if (d.empty()) return;
-            fs::path norm = fs::weakly_canonical(d, ec);
-            if (ec) norm = d;
-            for (const auto& existing : p.modelSearchDirs) {
-                if (existing == norm) return;
-            }
-            p.modelSearchDirs.push_back(norm);
-        };
-        addModelDir(p.modelsDir);
-        addModelDir(p.exeDir / "models");
-        for (const auto& r : candidateRoots) addModelDir(r / "models");
+        p.modelSearchDirs.clear();
+        p.modelSearchDirs.push_back(p.modelsDir);
 
         p.inferCliPath = findInferCliIn(candidateRoots);
         return p;

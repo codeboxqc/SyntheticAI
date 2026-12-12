@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(STUDIO_ENABLE_FLUIDSYNTH "Link FluidSynth SoundFont2 synthesizer if found" ON)
-option(STUDIO_ENABLE_LIBINFER   "Link codeboxqc/libinfer C ABI directly if present" OFF)
+option(STUDIO_ENABLE_LIBINFER   "Link codeboxqc/libinfer C ABI directly if present" ON)
 option(STUDIO_ENABLE_CURL       "Use libcurl for HTTPS model downloads if found" ON)
 option(STUDIO_BUILD_TESTS       "Build automated CTest test suite" ON)
 set(LIBINFER_ROOT "" CACHE PATH "Path to prebuilt or cloned codeboxqc/libinfer directory")
@@ -96,8 +96,12 @@ endif()
 # 6. codeboxqc/libinfer integration (direct library or submodule)
 if(STUDIO_ENABLE_LIBINFER)
     if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/libinfer/CMakeLists.txt")
+        set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+        set(INFER_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
+        set(INFER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(INFER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         add_subdirectory(third_party/libinfer)
-        list(APPEND STUDIO_EXTRA_LIBS infer)
+        list(APPEND STUDIO_EXTRA_LIBS infer_core)
         list(APPEND STUDIO_EXTRA_INCLUDES "${CMAKE_SOURCE_DIR}/third_party/libinfer/include")
         list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_LIBINFER_DIRECT=1)
         message(STATUS "Using vendored codeboxqc/libinfer submodule.")
@@ -196,6 +200,59 @@ if(WIN32)
             $<TARGET_FILE:SDL3::SDL3>
             $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
     )
+    if(TARGET infer_core)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:infer_core>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
+    if(TARGET llama)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:llama>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
+    if(TARGET ggml)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:ggml>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
+    if(TARGET ggml-base)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:ggml-base>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
+    if(TARGET ggml-cpu)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:ggml-cpu>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
+elseif(UNIX AND NOT APPLE)
+    set_target_properties(SDL3_AI_MIDI_Studio PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+    if(TARGET ggml-cpu)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:ggml-cpu>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
+elseif(APPLE)
+    set_target_properties(SDL3_AI_MIDI_Studio PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+    if(TARGET ggml-cpu)
+        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:ggml-cpu>
+                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        )
+    endif()
 endif()
 
 # Automated Test Suite

@@ -32,6 +32,11 @@ LibInferEngine::~LibInferEngine() {
 
 void LibInferEngine::cancelGeneration() {
     cancel_.store(true, std::memory_order_release);
+#ifdef STUDIO_HAS_LIBINFER_DIRECT
+    if (directCtx_) {
+        infer_abort(static_cast<infer_ctx*>(directCtx_));
+    }
+#endif
 #ifndef _WIN32
     int pid = activeChildPid_.load(std::memory_order_acquire);
     if (pid > 0) {
@@ -60,32 +65,40 @@ bool LibInferEngine::loadModel(const InferConfig& cfg, const GgufMetadata& meta,
     if (activeCfg_.gpuLayers < 0) activeCfg_.gpuLayers = est.recommendedGpuLayers;
 
 #ifdef STUDIO_HAS_LIBINFER_DIRECT
-    infer_config icfg = infer_config_default();
-    icfg.model_path = activeCfg_.modelPath.c_str();
-    icfg.n_ctx = static_cast<int>(activeCfg_.contextLength);
-    icfg.n_gpu_layers = activeCfg_.gpuLayers;
-    icfg.temperature = activeCfg_.temperature;
-    if (activeCfg_.profile == "max_speed") icfg.profile = INFER_PROFILE_MAX_SPEED;
-    else if (activeCfg_.profile == "max_model_size") icfg.profile = INFER_PROFILE_MAX_MODEL_SIZE;
-    else icfg.profile = INFER_PROFILE_BALANCED;
-
-    for (int ngl = activeCfg_.gpuLayers; ngl >= 0; ngl = (ngl == 0 ? -1 : ngl / 2)) {
-        icfg.n_gpu_layers = ngl;
-        infer_model* mdl = infer_model_load(&icfg);
-        if (mdl) {
-            infer_ctx* ctx = infer_ctx_create_from_model(mdl, &icfg);
-            if (ctx) {
-                directModel_ = mdl;
-                directCtx_ = ctx;
-                activeCfg_.gpuLayers = ngl;
-                loaded_.store(true, std::memory_order_release);
-                return true;
-            }
-            infer_model_free(mdl);
-        }
+    infer_model_params params = infer_model_default_params();
+    params.requested_ctx = activeCfg_.contextLength;
+    params.n_gpu_layers = activeCfg_.gpuLayers;
+    params.allow_gpu_layer_reduction = true;
+    params.allow_ctx_reduction = true;
+    switch (activeCfg_.kvQuant) {
+        case KvCacheQuant::Q8_0: params.kv_type_k = INFER_KV_TYPE_Q8_0; params.kv_type_v = INFER_KV_TYPE_Q8_0; break;
+        case KvCacheQuant::Q4_0: params.kv_type_k = INFER_KV_TYPE_Q4_0; params.kv_type_v = INFER_KV_TYPE_Q4_0; break;
+        default:                 params.kv_type_k = INFER_KV_TYPE_F16;  params.kv_type_v = INFER_KV_TYPE_F16;  break;
     }
-    errorMsg = "libinfer failed to load GGUF even after CPU fallback.";
-    return false;
+    if (activeCfg_.profile == "max_speed") params.profile = INFER_PROFILE_MAX_SPEED;
+    else if (activeCfg_.profile == "max_model_size") params.profile = INFER_PROFILE_MAX_MODEL_SIZE;
+    else params.profile = INFER_PROFILE_BALANCED;
+
+    char errBuf[512] = {};
+    infer_model* mdl = infer_model_load(activeCfg_.modelPath.c_str(), &params, errBuf, sizeof(errBuf));
+    if (!mdl) {
+        errorMsg = errBuf[0] ? errBuf : "libinfer failed to load GGUF model into memory.";
+        return false;
+    }
+    infer_ctx* ctx = infer_ctx_create_from_model(mdl, &params, errBuf, sizeof(errBuf));
+    if (!ctx) {
+        errorMsg = errBuf[0] ? errBuf : "libinfer failed to create inference context.";
+        infer_model_free(mdl);
+        return false;
+    }
+    infer_sampler_params sp = infer_sampler_default_params();
+    sp.temperature = activeCfg_.temperature;
+    (void)infer_set_sampler(ctx, &sp);
+
+    directModel_ = mdl;
+    directCtx_ = ctx;
+    loaded_.store(true, std::memory_order_release);
+    return true;
 #else
     if (!fs::exists(activeCfg_.inferCliPath)) {
         for (const char* cand : {
@@ -120,7 +133,7 @@ void LibInferEngine::unloadModel() {
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lk(engineMtx_);
 #ifdef STUDIO_HAS_LIBINFER_DIRECT
-    if (directCtx_) { infer_ctx_free(static_cast<infer_ctx*>(directCtx_)); directCtx_ = nullptr; }
+    if (directCtx_) { infer_free(static_cast<infer_ctx*>(directCtx_)); directCtx_ = nullptr; }
     if (directModel_) { infer_model_free(static_cast<infer_model*>(directModel_)); directModel_ = nullptr; }
 #endif
     loaded_.store(false, std::memory_order_release);
@@ -169,20 +182,34 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
         const std::function<void(const std::string&)>* cb;
     } bridge{&res.text, &res.tokensGenerated, &cancel_, &onToken};
 
-    auto tokenCb = [](const char* tok, void* ud) -> int {
+    auto tokenCb = [](const char* tok, void* ud) -> bool {
         auto* b = static_cast<StreamBridge*>(ud);
-        if (b->cancel->load(std::memory_order_acquire)) return 1;
+        if (b->cancel->load(std::memory_order_acquire)) return false;
         std::string piece(tok ? tok : "");
         *(b->accum) += piece;
         (*(b->tokCount))++;
         if (b->cb && *(b->cb)) (*(b->cb))(piece);
-        return 0;
+        return true;
     };
-    int rc = infer_generate_stream(static_cast<infer_ctx*>(directCtx_),
-                                   systemPrompt.c_str(), userPrompt.c_str(),
-                                   activeCfg_.maxTokens, tokenCb, &bridge);
-    res.success = (rc == 0 && !res.text.empty());
-    if (!res.success) res.error = "libinfer generation returned status " + std::to_string(rc);
+
+    std::vector<infer_chat_msg> msgs;
+    if (!systemPrompt.empty()) msgs.push_back({"system", systemPrompt.c_str()});
+    msgs.push_back({"user", userPrompt.c_str()});
+
+    bool ok = infer_generate_chat(static_cast<infer_ctx*>(directCtx_),
+                                  msgs.data(), msgs.size(),
+                                  static_cast<int32_t>(activeCfg_.maxTokens),
+                                  tokenCb, &bridge);
+    res.success = (ok && !res.text.empty() && !cancel_.load(std::memory_order_acquire));
+    if (!res.success) {
+        if (cancel_.load(std::memory_order_acquire)) {
+            res.error = "AI generation cancelled.";
+        } else {
+            char errBuf[512] = {};
+            infer_get_last_error(static_cast<infer_ctx*>(directCtx_), errBuf, sizeof(errBuf));
+            res.error = errBuf[0] ? errBuf : "libinfer generation failed.";
+        }
+    }
 #else
     if (!fs::exists(activeCfg_.inferCliPath)) {
         res.error = "infer_cli executable not found at: " + activeCfg_.inferCliPath +
