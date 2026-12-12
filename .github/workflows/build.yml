@@ -1,0 +1,144 @@
+name: Build SDL3 AI MIDI Studio (Cross-Platform)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux-x64
+            ext: ""
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+            ext: ""
+            archive: tar.gz
+          - os: windows-2022
+            name: windows-x64
+            ext: ".exe"
+            archive: zip
+          - os: macos-latest
+            name: macos-arm64
+            ext: ""
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build git pkg-config \
+            libfluidsynth-dev libcurl4-openssl-dev \
+            libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxss-dev libwayland-dev \
+            libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev
+
+      - name: Install macOS Dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja fluid-synth curl sdl3
+
+      - name: Clone & Build libinfer (with llama.cpp)
+        shell: bash
+        run: |
+          mkdir -p third_party
+          if [ ! -d third_party/libinfer/.git ]; then
+            git clone --depth 1 https://github.com/codeboxqc/libinfer.git third_party/libinfer
+          fi
+          mkdir -p third_party/libinfer/third_party
+          if [ ! -d third_party/libinfer/third_party/llama.cpp/.git ]; then
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/libinfer/third_party/llama.cpp
+          fi
+          cmake -S third_party/libinfer -B third_party/libinfer/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DINFER_BUILD_BENCHMARK=OFF \
+            -DINFER_BUILD_TESTS=OFF
+          cmake --build third_party/libinfer/build --config Release -j 4
+
+      - name: Configure SDL3 AI MIDI Studio
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build SDL3 AI MIDI Studio
+        shell: bash
+        run: |
+          cmake --build build --config Release -j 4
+
+      - name: Run Automated CTest Suite
+        shell: bash
+        run: |
+          ctest --test-dir build -C Release --output-on-failure -V
+
+      - name: Package Portable Cross-Platform Bundle
+        shell: bash
+        run: |
+          PKG="dist/SDL3-AI-MIDI-Studio-${{ matrix.name }}"
+          mkdir -p "$PKG/models" "$PKG/sounds" "$PKG/instruments" "$PKG/projects" "$PKG/exports" "$PKG/config"
+          cp config/studio_config.json "$PKG/config/"
+
+          # Copy main executable & Windows DLLs if present
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp build/Release/SDL3_AI_MIDI_Studio.exe "$PKG/"
+            cp build/Release/*.dll "$PKG/" 2>/dev/null || true
+            cp third_party/libinfer/build/Release/infer_cli.exe "$PKG/" 2>/dev/null || \
+              cp third_party/libinfer/build/bin/Release/infer_cli.exe "$PKG/" 2>/dev/null || true
+            cp third_party/libinfer/build/Release/*.dll "$PKG/" 2>/dev/null || true
+            cp third_party/libinfer/build/bin/Release/*.dll "$PKG/" 2>/dev/null || true
+          else
+            cp build/SDL3_AI_MIDI_Studio "$PKG/"
+            cp third_party/libinfer/build/infer_cli "$PKG/" 2>/dev/null || true
+            cp -P third_party/libinfer/build/libinfer.* "$PKG/" 2>/dev/null || true
+            cp -P third_party/libinfer/build/bin/libggml* "$PKG/" 2>/dev/null || true
+            cp -P third_party/libinfer/build/bin/libllama* "$PKG/" 2>/dev/null || true
+          fi
+
+          # Create archive
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell -Command "Compress-Archive -Path '$PKG/*' -DestinationPath 'dist/SDL3-AI-MIDI-Studio-${{ matrix.name }}.zip' -Force"
+          else
+            tar -czf "dist/SDL3-AI-MIDI-Studio-${{ matrix.name }}.tar.gz" -C dist "SDL3-AI-MIDI-Studio-${{ matrix.name }}"
+          fi
+          ls -lh dist/
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDL3-AI-MIDI-Studio-${{ matrix.name }}
+          path: dist/SDL3-AI-MIDI-Studio-${{ matrix.name }}.${{ matrix.archive }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

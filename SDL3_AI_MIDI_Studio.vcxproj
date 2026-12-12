@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{7C4E9B31-6A12-4D88-9F53-3E8A4F1C2B01}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>SDL3_AI_MIDI_Studio</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <NMakeBuildCommandLine>cmake -S "$(ProjectDir)." -B "$(ProjectDir)build\windows-vs2022" -G "Visual Studio 17 2022" -A x64 &amp;&amp; cmake --build "$(ProjectDir)build\windows-vs2022" --config Debug --parallel</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>cmake -S "$(ProjectDir)." -B "$(ProjectDir)build\windows-vs2022" -G "Visual Studio 17 2022" -A x64 &amp;&amp; cmake --build "$(ProjectDir)build\windows-vs2022" --config Debug --clean-first --parallel</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>cmake --build "$(ProjectDir)build\windows-vs2022" --config Debug --target clean</NMakeCleanCommandLine>
+    <NMakeOutput>$(ProjectDir)build\windows-vs2022\Debug\SDL3_AI_MIDI_Studio.exe</NMakeOutput>
+    <NMakePreprocessorDefinitions>_DEBUG;WIN32;_WINDOWS;%(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)build\windows-vs2022\_deps\sdl3-src\include;$(ProjectDir)build\windows-vs2022\_deps\imgui-src;$(ProjectDir)build\windows-vs2022\_deps\nlohmann_json-src\include;%(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <LocalDebuggerCommand>$(ProjectDir)build\windows-vs2022\Debug\SDL3_AI_MIDI_Studio.exe</LocalDebuggerCommand>
+    <LocalDebuggerWorkingDirectory>$(ProjectDir)</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <NMakeBuildCommandLine>cmake -S "$(ProjectDir)." -B "$(ProjectDir)build\windows-vs2022" -G "Visual Studio 17 2022" -A x64 &amp;&amp; cmake --build "$(ProjectDir)build\windows-vs2022" --config Release --parallel</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>cmake -S "$(ProjectDir)." -B "$(ProjectDir)build\windows-vs2022" -G "Visual Studio 17 2022" -A x64 &amp;&amp; cmake --build "$(ProjectDir)build\windows-vs2022" --config Release --clean-first --parallel</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>cmake --build "$(ProjectDir)build\windows-vs2022" --config Release --target clean</NMakeCleanCommandLine>
+    <NMakeOutput>$(ProjectDir)build\windows-vs2022\Release\SDL3_AI_MIDI_Studio.exe</NMakeOutput>
+    <NMakePreprocessorDefinitions>NDEBUG;WIN32;_WINDOWS;%(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)build\windows-vs2022\_deps\sdl3-src\include;$(ProjectDir)build\windows-vs2022\_deps\imgui-src;$(ProjectDir)build\windows-vs2022\_deps\nlohmann_json-src\include;%(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <LocalDebuggerCommand>$(ProjectDir)build\windows-vs2022\Release\SDL3_AI_MIDI_Studio.exe</LocalDebuggerCommand>
+    <LocalDebuggerWorkingDirectory>$(ProjectDir)</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="CMakeLists.txt" />
+    <None Include="CMakePresets.json" />
+    <None Include="build_vs2022.bat" />
+    <None Include="config\studio_config.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\main\main.cpp" />
+    <ClCompile Include="src\application\studio_app.cpp" />
+    <ClCompile Include="src\ai\libinfer_engine.cpp" />
+    <ClCompile Include="src\audio\audio_engine.cpp" />
+    <ClCompile Include="src\audio\custom_synth.cpp" />
+    <ClCompile Include="src\audio\opl_synth.cpp" />
+    <ClCompile Include="src\composer\ai_composer.cpp" />
+    <ClCompile Include="src\effects\audio_effects.cpp" />
+    <ClCompile Include="src\instruments\instrument_bank.cpp" />
+    <ClCompile Include="src\midi\midi_file.cpp" />
+    <ClCompile Include="src\midi\midi_hardware.cpp" />
+    <ClCompile Include="src\midi\midi_sequencer.cpp" />
+    <ClCompile Include="src\models\gguf_inspector.cpp" />
+    <ClCompile Include="src\models\model_manager.cpp" />
+    <ClCompile Include="src\piano\virtual_piano.cpp" />
+    <ClCompile Include="src\platform\hardware_info.cpp" />
+    <ClCompile Include="src\project\project_manager.cpp" />
+    <ClCompile Include="src\training\note_trainer.cpp" />
+    <ClCompile Include="src\ui\piano_roll_editor.cpp" />
+    <ClCompile Include="src\ui\studio_theme.cpp" />
+    <ClCompile Include="src\ui\studio_ui.cpp" />
+    <ClCompile Include="tests\test_studio.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\application\studio_app.hpp" />
+    <ClInclude Include="src\ai\libinfer_engine.hpp" />
+    <ClInclude Include="src\audio\audio_engine.hpp" />
+    <ClInclude Include="src\audio\custom_synth.hpp" />
+    <ClInclude Include="src\audio\lockfree_ring.hpp" />
+    <ClInclude Include="src\audio\opl_synth.hpp" />
+    <ClInclude Include="src\composer\ai_composer.hpp" />
+    <ClInclude Include="src\effects\audio_effects.hpp" />
+    <ClInclude Include="src\instruments\instrument_bank.hpp" />
+    <ClInclude Include="src\midi\midi_file.hpp" />
+    <ClInclude Include="src\midi\midi_hardware.hpp" />
+    <ClInclude Include="src\midi\midi_sequencer.hpp" />
+    <ClInclude Include="src\midi\midi_types.hpp" />
+    <ClInclude Include="src\models\gguf_inspector.hpp" />
+    <ClInclude Include="src\models\model_manager.hpp" />
+    <ClInclude Include="src\piano\virtual_piano.hpp" />
+    <ClInclude Include="src\platform\hardware_info.hpp" />
+    <ClInclude Include="src\platform\studio_paths.hpp" />
+    <ClInclude Include="src\project\project_manager.hpp" />
+    <ClInclude Include="src\training\note_trainer.hpp" />
+    <ClInclude Include="src\ui\piano_roll_editor.hpp" />
+    <ClInclude Include="src\ui\studio_theme.hpp" />
+    <ClInclude Include="src\ui\studio_ui.hpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

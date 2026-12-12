@@ -1,0 +1,9 @@
+﻿*.gguf
+*.bin
+*.mid
+*.wav
+build/
+build_*/
+.vs/
+__pycache__/
+venv/

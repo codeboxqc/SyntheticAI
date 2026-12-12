@@ -1,0 +1,207 @@
+cmake_minimum_required(VERSION 3.20)
+project(SDL3_AI_MIDI_Studio VERSION 1.0.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(STUDIO_ENABLE_FLUIDSYNTH "Link FluidSynth SoundFont2 synthesizer if found" ON)
+option(STUDIO_ENABLE_LIBINFER   "Link codeboxqc/libinfer C ABI directly if present" OFF)
+option(STUDIO_ENABLE_CURL       "Use libcurl for HTTPS model downloads if found" ON)
+option(STUDIO_BUILD_TESTS       "Build automated CTest test suite" ON)
+set(LIBINFER_ROOT "" CACHE PATH "Path to prebuilt or cloned codeboxqc/libinfer directory")
+
+include(FetchContent)
+find_package(Threads REQUIRED)
+
+# 1. SDL3 (system package or FetchContent)
+find_package(SDL3 QUIET)
+if(NOT SDL3_FOUND)
+    message(STATUS "SDL3 not found on system; fetching SDL3 via FetchContent...")
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(SDL3
+        GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+        GIT_TAG release-3.2.18
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(SDL3)
+endif()
+
+# 2. Dear ImGui (docking branch)
+FetchContent_Declare(imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG docking
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(imgui)
+
+add_library(imgui_sdl3 STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
+)
+target_include_directories(imgui_sdl3 PUBLIC
+    ${imgui_SOURCE_DIR}
+    ${imgui_SOURCE_DIR}/backends
+)
+target_link_libraries(imgui_sdl3 PUBLIC SDL3::SDL3)
+
+# 3. nlohmann/json (header-only)
+FetchContent_Declare(nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG v3.11.3
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
+# 4. Optional FluidSynth
+set(STUDIO_EXTRA_LIBS "")
+set(STUDIO_EXTRA_INCLUDES "")
+set(STUDIO_EXTRA_DEFS "")
+
+if(STUDIO_ENABLE_FLUIDSYNTH)
+    find_package(FluidSynth QUIET)
+    if(FluidSynth_FOUND)
+        list(APPEND STUDIO_EXTRA_LIBS FluidSynth::libfluidsynth)
+        list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
+        message(STATUS "FluidSynth found via CMake config.")
+    else()
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(FLUIDSYNTH QUIET fluidsynth)
+            if(FLUIDSYNTH_FOUND)
+                list(APPEND STUDIO_EXTRA_LIBS ${FLUIDSYNTH_LIBRARIES})
+                list(APPEND STUDIO_EXTRA_INCLUDES ${FLUIDSYNTH_INCLUDE_DIRS})
+                list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
+                message(STATUS "FluidSynth found via pkg-config.")
+            endif()
+        endif()
+    endif()
+endif()
+
+# 5. Optional libcurl (for in-app HuggingFace downloads; falls back to curl CLI / WinHTTP)
+if(STUDIO_ENABLE_CURL)
+    find_package(CURL QUIET)
+    if(CURL_FOUND)
+        list(APPEND STUDIO_EXTRA_LIBS CURL::libcurl)
+        list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_CURL=1)
+        message(STATUS "libcurl found; enabling native HTTPS downloads.")
+    endif()
+endif()
+
+# 6. codeboxqc/libinfer integration (direct library or submodule)
+if(STUDIO_ENABLE_LIBINFER)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/libinfer/CMakeLists.txt")
+        add_subdirectory(third_party/libinfer)
+        list(APPEND STUDIO_EXTRA_LIBS infer)
+        list(APPEND STUDIO_EXTRA_INCLUDES "${CMAKE_SOURCE_DIR}/third_party/libinfer/include")
+        list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_LIBINFER_DIRECT=1)
+        message(STATUS "Using vendored codeboxqc/libinfer submodule.")
+    elseif(LIBINFER_ROOT AND EXISTS "${LIBINFER_ROOT}/include/infer.h")
+        find_library(LIBINFER_LIB NAMES infer libinfer
+            PATHS "${LIBINFER_ROOT}/lib" "${LIBINFER_ROOT}/build" "${LIBINFER_ROOT}/build/Release"
+            NO_DEFAULT_PATH)
+        if(LIBINFER_LIB)
+            list(APPEND STUDIO_EXTRA_LIBS "${LIBINFER_LIB}")
+            list(APPEND STUDIO_EXTRA_INCLUDES "${LIBINFER_ROOT}/include")
+            list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_LIBINFER_DIRECT=1)
+            message(STATUS "Using prebuilt libinfer at: ${LIBINFER_LIB}")
+        else()
+            message(WARNING "LIBINFER_ROOT set, but libinfer library not found; falling back to infer_cli bridge.")
+        endif()
+    else()
+        message(WARNING "STUDIO_ENABLE_LIBINFER=ON but libinfer not found in third_party/libinfer or LIBINFER_ROOT; using infer_cli bridge.")
+    endif()
+endif()
+
+# Platform libs for hardware detection & native Hardware MIDI IN/OUT
+if(WIN32)
+    list(APPEND STUDIO_EXTRA_LIBS dxgi winhttp winmm)
+elseif(APPLE)
+    find_library(COREMIDI_FRAMEWORK CoreMIDI)
+    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation)
+    if(COREMIDI_FRAMEWORK)
+        list(APPEND STUDIO_EXTRA_LIBS ${COREMIDI_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+    endif()
+elseif(UNIX AND NOT APPLE)
+    list(APPEND STUDIO_EXTRA_LIBS dl)
+    find_package(ALSA QUIET)
+    if(ALSA_FOUND)
+        list(APPEND STUDIO_EXTRA_LIBS ALSA::ALSA)
+        list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_ALSA=1)
+        message(STATUS "ALSA found; enabling Linux hardware MIDI IN/OUT sequencer.")
+    endif()
+endif()
+
+# Core studio library (shared between GUI executable and automated tests)
+add_library(studio_core STATIC
+    src/midi/midi_file.cpp
+    src/midi/midi_sequencer.cpp
+    src/midi/midi_hardware.cpp
+    src/instruments/instrument_bank.cpp
+    src/audio/opl_synth.cpp
+    src/audio/custom_synth.cpp
+    src/effects/audio_effects.cpp
+    src/audio/audio_engine.cpp
+    src/training/note_trainer.cpp
+    src/platform/hardware_info.cpp
+    src/models/gguf_inspector.cpp
+    src/models/model_manager.cpp
+    src/ai/libinfer_engine.cpp
+    src/composer/ai_composer.cpp
+    src/project/project_manager.cpp
+)
+target_include_directories(studio_core PUBLIC
+    ${CMAKE_SOURCE_DIR}/src
+    ${STUDIO_EXTRA_INCLUDES}
+)
+target_compile_definitions(studio_core PUBLIC ${STUDIO_EXTRA_DEFS})
+target_link_libraries(studio_core PUBLIC
+    SDL3::SDL3
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+    ${STUDIO_EXTRA_LIBS}
+)
+
+if(MSVC)
+    target_compile_options(studio_core PRIVATE /W4 /permissive- /Zc:__cplusplus)
+else()
+    target_compile_options(studio_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Main GUI Application
+add_executable(SDL3_AI_MIDI_Studio
+    src/main/main.cpp
+    src/application/studio_app.cpp
+    src/piano/virtual_piano.cpp
+    src/ui/studio_theme.cpp
+    src/ui/piano_roll_editor.cpp
+    src/ui/studio_ui.cpp
+)
+target_link_libraries(SDL3_AI_MIDI_Studio PRIVATE studio_core imgui_sdl3)
+
+# Ensure runtime directories exist in build directory
+foreach(dir assets models sounds instruments projects exports config)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/${dir}")
+endforeach()
+configure_file(config/studio_config.json "${CMAKE_BINARY_DIR}/config/studio_config.json" COPYONLY)
+
+if(WIN32)
+    add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:SDL3::SDL3>
+            $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+    )
+endif()
+
+# Automated Test Suite
+if(STUDIO_BUILD_TESTS)
+    enable_testing()
+    add_executable(studio_tests tests/test_studio.cpp)
+    target_link_libraries(studio_tests PRIVATE studio_core)
+    add_test(NAME StudioAutomatedSuite COMMAND studio_tests)
+endif()

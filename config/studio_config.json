@@ -1,0 +1,25 @@
+{
+  "audio": {
+    "sample_rate": 48000,
+    "buffer_frames": 256,
+    "soundfont_path": "sounds/FluidR3_GM.sf2",
+    "master_volume": 0.85
+  },
+  "ui": {
+    "theme": "anime_dark",
+    "window_width": 1600,
+    "window_height": 960,
+    "piano_mode": "88key",
+    "keyboard_base_octave": 4
+  },
+  "ai": {
+    "models_dir": "models",
+    "infer_cli_path": "third_party/libinfer/build/infer_cli",
+    "context_length": 4096,
+    "kv_cache_quant": "Q8_0",
+    "gpu_layers": -1,
+    "profile": "balanced",
+    "temperature": 0.7
+  },
+  "autosave_seconds": 60
+}
