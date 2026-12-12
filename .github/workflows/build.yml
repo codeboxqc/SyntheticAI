@@ -47,7 +47,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential cmake ninja-build git pkg-config \
-            libfluidsynth-dev libcurl4-openssl-dev \
+            fluidsynth libfluidsynth-dev libcurl4-openssl-dev \
             libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev \
             libxcursor-dev libxfixes-dev libxi-dev libxss-dev libwayland-dev \
             libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev
@@ -57,28 +57,26 @@ jobs:
         run: |
           brew install cmake ninja fluid-synth curl sdl3
 
-      - name: Clone & Build libinfer (with llama.cpp)
+      - name: Clone Latest libinfer & llama.cpp
         shell: bash
         run: |
           mkdir -p third_party
           if [ ! -d third_party/libinfer/.git ]; then
             git clone --depth 1 https://github.com/codeboxqc/libinfer.git third_party/libinfer
+          else
+            git -C third_party/libinfer pull --ff-only || true
           fi
           mkdir -p third_party/libinfer/third_party
           if [ ! -d third_party/libinfer/third_party/llama.cpp/.git ]; then
             git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/libinfer/third_party/llama.cpp
+          else
+            git -C third_party/libinfer/third_party/llama.cpp pull --ff-only || true
           fi
-          cmake -S third_party/libinfer -B third_party/libinfer/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_NATIVE=OFF \
-            -DINFER_BUILD_BENCHMARK=OFF \
-            -DINFER_BUILD_TESTS=OFF
-          cmake --build third_party/libinfer/build --config Release -j 4
 
       - name: Configure SDL3 AI MIDI Studio
         shell: bash
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTUDIO_ENABLE_LIBINFER=ON -DGGML_NATIVE=OFF
 
       - name: Build SDL3 AI MIDI Studio
         shell: bash
@@ -94,23 +92,24 @@ jobs:
         shell: bash
         run: |
           PKG="dist/SDL3-AI-MIDI-Studio-${{ matrix.name }}"
-          mkdir -p "$PKG/models" "$PKG/sounds" "$PKG/instruments" "$PKG/projects" "$PKG/exports" "$PKG/config"
+          mkdir -p "$PKG/assets" "$PKG/models" "$PKG/sounds" "$PKG/instruments" "$PKG/projects" "$PKG/exports" "$PKG/config"
           cp config/studio_config.json "$PKG/config/"
+          if [ -d assets ] && [ "$(ls -A assets 2>/dev/null)" ]; then
+            cp -r assets/* "$PKG/assets/" 2>/dev/null || true
+          fi
 
-          # Copy main executable & Windows DLLs if present
+          # Copy main executable & all runtime shared libraries (SDL3, infer, llama, ggml, GPU backends)
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp build/Release/SDL3_AI_MIDI_Studio.exe "$PKG/"
             cp build/Release/*.dll "$PKG/" 2>/dev/null || true
-            cp third_party/libinfer/build/Release/infer_cli.exe "$PKG/" 2>/dev/null || \
-              cp third_party/libinfer/build/bin/Release/infer_cli.exe "$PKG/" 2>/dev/null || true
-            cp third_party/libinfer/build/Release/*.dll "$PKG/" 2>/dev/null || true
-            cp third_party/libinfer/build/bin/Release/*.dll "$PKG/" 2>/dev/null || true
+            cp build/third_party/libinfer/Release/*.dll "$PKG/" 2>/dev/null || true
+            cp build/third_party/libinfer/third_party/llama.cpp/bin/Release/*.dll "$PKG/" 2>/dev/null || true
           else
             cp build/SDL3_AI_MIDI_Studio "$PKG/"
-            cp third_party/libinfer/build/infer_cli "$PKG/" 2>/dev/null || true
-            cp -P third_party/libinfer/build/libinfer.* "$PKG/" 2>/dev/null || true
-            cp -P third_party/libinfer/build/bin/libggml* "$PKG/" 2>/dev/null || true
-            cp -P third_party/libinfer/build/bin/libllama* "$PKG/" 2>/dev/null || true
+            cp -P build/*.so* "$PKG/" 2>/dev/null || true
+            cp -P build/*.dylib "$PKG/" 2>/dev/null || true
+            cp -P build/third_party/libinfer/libinfer.* "$PKG/" 2>/dev/null || true
+            cp -P build/third_party/libinfer/third_party/llama.cpp/bin/lib* "$PKG/" 2>/dev/null || true
           fi
 
           # Create archive

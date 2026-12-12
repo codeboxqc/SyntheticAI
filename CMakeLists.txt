@@ -64,21 +64,22 @@ set(STUDIO_EXTRA_INCLUDES "")
 set(STUDIO_EXTRA_DEFS "")
 
 if(STUDIO_ENABLE_FLUIDSYNTH)
-    find_package(FluidSynth QUIET)
-    if(FluidSynth_FOUND)
-        list(APPEND STUDIO_EXTRA_LIBS FluidSynth::libfluidsynth)
-        list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
-        message(STATUS "FluidSynth found via CMake config.")
-    else()
-        find_package(PkgConfig QUIET)
-        if(PkgConfig_FOUND)
-            pkg_check_modules(FLUIDSYNTH QUIET fluidsynth)
-            if(FLUIDSYNTH_FOUND)
-                list(APPEND STUDIO_EXTRA_LIBS ${FLUIDSYNTH_LIBRARIES})
-                list(APPEND STUDIO_EXTRA_INCLUDES ${FLUIDSYNTH_INCLUDE_DIRS})
-                list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
-                message(STATUS "FluidSynth found via pkg-config.")
-            endif()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(FLUIDSYNTH QUIET fluidsynth)
+        if(FLUIDSYNTH_FOUND)
+            list(APPEND STUDIO_EXTRA_LIBS ${FLUIDSYNTH_LIBRARIES})
+            list(APPEND STUDIO_EXTRA_INCLUDES ${FLUIDSYNTH_INCLUDE_DIRS})
+            list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
+            message(STATUS "FluidSynth found via pkg-config.")
+        endif()
+    endif()
+    if(NOT FLUIDSYNTH_FOUND)
+        find_package(FluidSynth QUIET)
+        if(FluidSynth_FOUND)
+            list(APPEND STUDIO_EXTRA_LIBS FluidSynth::libfluidsynth)
+            list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
+            message(STATUS "FluidSynth found via CMake config.")
         endif()
     endif()
 endif()
@@ -100,6 +101,13 @@ if(STUDIO_ENABLE_LIBINFER)
         set(INFER_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
         set(INFER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(INFER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        if(NOT DEFINED GGML_CUDA)
+            find_package(CUDAToolkit QUIET)
+            if(CUDAToolkit_FOUND)
+                set(GGML_CUDA ON CACHE BOOL "" FORCE)
+                message(STATUS "CUDA Toolkit found; enabling GGML_CUDA for GPU inference.")
+            endif()
+        endif()
         add_subdirectory(third_party/libinfer)
         list(APPEND STUDIO_EXTRA_LIBS infer_core)
         list(APPEND STUDIO_EXTRA_INCLUDES "${CMAKE_SOURCE_DIR}/third_party/libinfer/include")
@@ -195,64 +203,51 @@ endforeach()
 configure_file(config/studio_config.json "${CMAKE_BINARY_DIR}/config/studio_config.json" COPYONLY)
 
 if(WIN32)
-    add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:SDL3::SDL3>
-            $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-    )
-    if(TARGET infer_core)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:infer_core>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+    foreach(_rt_target SDL3::SDL3 infer_core llama ggml ggml-base ggml-cpu ggml-cuda ggml-vulkan ggml-opencl ggml-blas)
+        if(TARGET ${_rt_target})
+            add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:${_rt_target}>
+                    $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+            )
+        endif()
+    endforeach()
+    if(CUDAToolkit_FOUND AND CUDAToolkit_BIN_DIR)
+        file(GLOB _cuda_rt_dlls
+            "${CUDAToolkit_BIN_DIR}/cudart64_*.dll"
+            "${CUDAToolkit_BIN_DIR}/cublas64_*.dll"
+            "${CUDAToolkit_BIN_DIR}/cublasLt64_*.dll"
         )
-    endif()
-    if(TARGET llama)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:llama>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-        )
-    endif()
-    if(TARGET ggml)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:ggml>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-        )
-    endif()
-    if(TARGET ggml-base)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:ggml-base>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-        )
-    endif()
-    if(TARGET ggml-cpu)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:ggml-cpu>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-        )
+        foreach(_cuda_dll ${_cuda_rt_dlls})
+            add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_cuda_dll}"
+                    $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+            )
+        endforeach()
     endif()
 elseif(UNIX AND NOT APPLE)
     set_target_properties(SDL3_AI_MIDI_Studio PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
-    if(TARGET ggml-cpu)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:ggml-cpu>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-        )
-    endif()
+    foreach(_rt_target infer_core llama ggml ggml-base ggml-cpu ggml-cuda ggml-vulkan ggml-opencl ggml-blas)
+        if(TARGET ${_rt_target})
+            add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:${_rt_target}>
+                    $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+            )
+        endif()
+    endforeach()
 elseif(APPLE)
     set_target_properties(SDL3_AI_MIDI_Studio PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
-    if(TARGET ggml-cpu)
-        add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:ggml-cpu>
-                $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
-        )
-    endif()
+    foreach(_rt_target infer_core llama ggml ggml-base ggml-cpu ggml-metal ggml-blas)
+        if(TARGET ${_rt_target})
+            add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:${_rt_target}>
+                    $<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+            )
+        endif()
+    endforeach()
 endif()
 
 # Automated Test Suite

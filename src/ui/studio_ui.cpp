@@ -1446,9 +1446,14 @@ void StudioUI::renderModelManager(ModelManager& models, LibInferEngine& ai) {
     // AI Debug & Inference Diagnostics Panel (shows exact CLI path, exit code, stdout, stderr, and parse reason)
     ImGui::Separator();
     if (ImGui::CollapsingHeader("AI Debug & Inference Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
+#ifdef STUDIO_HAS_LIBINFER_DIRECT
+        textColoredWrapped(ImVec4(0.25f, 1.0f, 0.55f, 1.0f),
+                           "Inference Backend: libinfer C ABI (in-memory) [ACTIVE]");
+#else
         bool cliExists = std::filesystem::exists(inferCliBuf_);
         textColoredWrapped(cliExists ? ImVec4(0.25f, 1.0f, 0.55f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
                            "infer_cli: %s [%s]", inferCliBuf_, cliExists ? "FOUND" : "MISSING");
+#endif
         ImGui::TextWrapped("Primary models/ folder: %s", paths_.modelsDir.string().c_str());
 
         auto tr = ai.lastDebugTrace();
