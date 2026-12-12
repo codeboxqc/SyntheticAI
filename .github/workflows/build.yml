@@ -57,26 +57,10 @@ jobs:
         run: |
           brew install cmake ninja fluid-synth curl sdl3
 
-      - name: Clone Latest libinfer & llama.cpp
-        shell: bash
-        run: |
-          mkdir -p third_party
-          if [ ! -d third_party/libinfer/.git ]; then
-            git clone --depth 1 https://github.com/codeboxqc/libinfer.git third_party/libinfer
-          else
-            git -C third_party/libinfer pull --ff-only || true
-          fi
-          mkdir -p third_party/libinfer/third_party
-          if [ ! -d third_party/libinfer/third_party/llama.cpp/.git ]; then
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/libinfer/third_party/llama.cpp
-          else
-            git -C third_party/libinfer/third_party/llama.cpp pull --ff-only || true
-          fi
-
       - name: Configure SDL3 AI MIDI Studio
         shell: bash
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTUDIO_ENABLE_LIBINFER=ON -DGGML_NATIVE=OFF
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTUDIO_ENABLE_LIBINFER=ON -DSTUDIO_FETCH_LIBINFER_PREBUILT=ON
 
       - name: Build SDL3 AI MIDI Studio
         shell: bash
@@ -98,18 +82,20 @@ jobs:
             cp -r assets/* "$PKG/assets/" 2>/dev/null || true
           fi
 
-          # Copy main executable & all runtime shared libraries (SDL3, infer, llama, ggml, GPU backends)
+          # Copy main executable & all runtime shared libraries (SDL3, infer, llama, ggml, cuda/, vulkan/, multi-CPU)
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp build/Release/SDL3_AI_MIDI_Studio.exe "$PKG/"
             cp build/Release/*.dll "$PKG/" 2>/dev/null || true
-            cp build/third_party/libinfer/Release/*.dll "$PKG/" 2>/dev/null || true
-            cp build/third_party/libinfer/third_party/llama.cpp/bin/Release/*.dll "$PKG/" 2>/dev/null || true
+            [ -d build/Release/cuda ] && cp -r build/Release/cuda "$PKG/" || true
+            [ -d build/Release/vulkan ] && cp -r build/Release/vulkan "$PKG/" || true
           else
             cp build/SDL3_AI_MIDI_Studio "$PKG/"
             cp -P build/*.so* "$PKG/" 2>/dev/null || true
             cp -P build/*.dylib "$PKG/" 2>/dev/null || true
-            cp -P build/third_party/libinfer/libinfer.* "$PKG/" 2>/dev/null || true
-            cp -P build/third_party/libinfer/third_party/llama.cpp/bin/lib* "$PKG/" 2>/dev/null || true
+            [ -d build/cuda ] && cp -r build/cuda "$PKG/" || true
+            [ -d build/vulkan ] && cp -r build/vulkan "$PKG/" || true
+            [ -d build/opencl ] && cp -r build/opencl "$PKG/" || true
+            [ -d build/metal ] && cp -r build/metal "$PKG/" || true
           fi
 
           # Create archive
