@@ -81,6 +81,9 @@ public:
         loopStartSec_.store(startSec, std::memory_order_release);
         loopEndSec_.store(endSec, std::memory_order_release);
     }
+    void setLiveHoldAtEnd(bool en) {
+        liveHoldAtEnd_.store(en, std::memory_order_release);
+    }
     void setSpeedMultiplier(double mult) { speedMult_.store(std::clamp(mult, 0.25, 2.5), std::memory_order_release); }
     void seekSeconds(double sec) {
         seekTargetSec_.store(std::max(0.0, sec), std::memory_order_release);
@@ -117,6 +120,7 @@ private:
 
     std::atomic<bool> playing_{false};
     std::atomic<bool> loopEnabled_{false};
+    std::atomic<bool> liveHoldAtEnd_{false};
     std::atomic<double> loopStartSec_{0.0};
     std::atomic<double> loopEndSec_{0.0};
     std::atomic<double> speedMult_{1.0};

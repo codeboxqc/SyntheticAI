@@ -52,6 +52,7 @@ private:
     void openMidiFileDialog(bool autoPlayAfterLoad = false);
     void pumpPendingMidiDialog(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& project);
     bool loadLocalModelEntry(ModelManager& models, LibInferEngine& ai, const ManagedModelEntry& m);
+    void loadLocalModelEntryAsync(ModelManager& models, LibInferEngine& ai, const ManagedModelEntry& m);
     void startAsyncAiJob(LibInferEngine& ai, const std::string& label,
                          std::function<std::function<void(AudioEngine&, ModelManager&, StudioProject&)>()> workFn);
     void pumpCompletedAiJob(AudioEngine& audio, ModelManager& models, StudioProject& project);
@@ -97,6 +98,8 @@ private:
     // Background AI worker state (prevents UI freeze and allows instant Cancel / Quit)
     std::thread aiJobThread_;
     std::atomic<bool> aiJobRunning_{false};
+    bool modelLoadingOverlayActive_ = false;
+    std::string modelLoadingName_;
     std::mutex aiJobMtx_;
     std::string aiJobLabel_;
     std::function<void(AudioEngine&, ModelManager&, StudioProject&)> aiJobApplyFn_;
@@ -164,6 +167,7 @@ private:
     bool liveJamUseLlm_ = true;
     bool liveJamFetchingNext_ = false;
     bool liveJamHasNext_ = false;
+    bool liveJamNeedsLlmPlan_ = false;
     int liveJamEngineMode_ = 0; // 0=Auto Hybrid (SF2+AdLib+Synth), 1=FluidSynth, 2=AdLib OPL3, 3=Custom Synth
     uint32_t liveJamPhraseIdx_ = 0;
     float liveJamComplexity_ = 0.78f;

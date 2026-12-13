@@ -2142,6 +2142,11 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
     uint32_t seed = freshRandomSeed() ^ (phraseIndex * 2654435761u + 97u);
     auto nextRand = [&]() -> uint32_t { seed = seed * 1664525u + 1013904223u; return seed; };
 
+    // Evolve harmonic color & groove feel on every phrase so Live Jam NEVER repeats the same 20s loop!
+    const int chordShift = static_cast<int>((phraseIndex * 2 + (nextRand() % 3)) % std::max<size_t>(1, chords.size()));
+    const int bassStyle = static_cast<int>(nextRand() % 4);
+    const int drumFeel = static_cast<int>(nextRand() % 3);
+
     auto scalePitch = [&](int rawPitch, int lo, int hi) -> uint8_t {
         return MusicTheory::snapPitchToScale(static_cast<uint8_t>(std::clamp(rawPitch, lo, hi)), plan.keyRootPc, plan.scale);
     };
@@ -2158,11 +2163,11 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
         tracks.push_back(std::move(tr));
     }
 
-    int curLeadPitch = 72 + plan.keyRootPc;
-    int curCounterPitch = 65 + plan.keyRootPc;
+    int curLeadPitch = 68 + plan.keyRootPc + static_cast<int>(nextRand() % 9);
+    int curCounterPitch = 62 + plan.keyRootPc + static_cast<int>(nextRand() % 7);
 
     for (int bar = 0; bar < totalBars; ++bar) {
-        const auto& ch = chords[(bar + static_cast<int>(phraseIndex * 2)) % chords.size()];
+        const auto& ch = chords[(bar + chordShift + ((bar >= 4 && (nextRand() % 4 == 0)) ? 1 : 0)) % chords.size()];
         const uint64_t barTick = static_cast<uint64_t>(bar) * tBar;
         const bool isCadenceBar = (bar == totalBars - 1) || (bar == totalBars / 2 - 1);
         const bool isClimax = (bar >= totalBars / 2 && bar < totalBars - 1);
@@ -2193,10 +2198,15 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
                 } else {
                     for (int b = 0; b < 4; ++b) {
                         uint64_t bt = barTick + b * tBeat;
-                        if (isDisco || b == 0 || b == 2) tr.notes.push_back({song.allocateNoteId(), bt, 120, 9, 36, 106, false});
+                        if (isDisco || b == 0 || b == 2 || (drumFeel == 1 && b == 3 && (nextRand() % 2 == 0)))
+                            tr.notes.push_back({song.allocateNoteId(), bt, 120, 9, 36, 106, false});
                         if (b == 1 || b == 3) tr.notes.push_back({song.allocateNoteId(), bt, 120, 9, 38, 98, false});
-                        tr.notes.push_back({song.allocateNoteId(), bt, 85, 9, 42, 74, false});
-                        tr.notes.push_back({song.allocateNoteId(), bt + tBeat / 2, 85, 9, static_cast<uint8_t>(isDisco ? 46 : 42), 64, false});
+                        uint8_t hatP = (drumFeel == 2 || isClimax) ? 51 : 42;
+                        tr.notes.push_back({song.allocateNoteId(), bt, 85, 9, hatP, 74, false});
+                        if (drumFeel != 0 || (nextRand() % 3 != 0)) {
+                            tr.notes.push_back({song.allocateNoteId(), bt + tBeat / 2, 85, 9,
+                                                static_cast<uint8_t>(isDisco ? 46 : hatP), 64, false});
+                        }
                     }
                     // Expressive tom fill into phrase boundary
                     if (bar == totalBars - 1 && comp >= 0.45f) {
@@ -2234,9 +2244,9 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
                     uint64_t t = barTick + static_cast<uint64_t>(s) * stepT;
                     if (isJazz && subdiv == 2 && (s % 2 == 1)) t += stepT / 6;
                     if (isCadenceBar && s >= (steps * 3) / 4) continue;
-                    if (isCadenceBar && s == steps / 2) {
+                    if (isCadenceBar && s == (steps * 3) / 4 - 1) {
                         uint8_t resolveP = scalePitch(72 + plan.keyRootPc + ch[0], 60, 88);
-                        tr.notes.push_back({song.allocateNoteId(), t, tBeat * 2 - 30, tr.channel, resolveP, 108, false});
+                        tr.notes.push_back({song.allocateNoteId(), t, tBeat + tBeat / 2, tr.channel, resolveP, 106, false});
                         curLeadPitch = resolveP;
                         break;
                     }
@@ -2285,6 +2295,16 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
                         tr.notes.push_back({song.allocateNoteId(), barTick + s * (tBeat / 2), tBeat / 2 - 18, tr.channel,
                                             bp, static_cast<uint8_t>(s % 2 == 0 ? 102 : 86), false});
                     }
+                } else if (bassStyle == 1) {
+                    for (int b = 0; b < 4; ++b) {
+                        uint8_t bp = (b == 0) ? rootB : ((b == 2) ? fifthB : scalePitch(rootB + ch[b % ch.size()], 28, 56));
+                        tr.notes.push_back({song.allocateNoteId(), barTick + b * tBeat, tBeat - 20, tr.channel, bp, 92, false});
+                    }
+                } else if (bassStyle == 2) {
+                    tr.notes.push_back({song.allocateNoteId(), barTick, tBeat * 3 / 2 - 20, tr.channel, rootB, 98, false});
+                    tr.notes.push_back({song.allocateNoteId(), barTick + tBeat * 3 / 2, tBeat / 2 - 15, tr.channel, fifthB, 86, false});
+                    tr.notes.push_back({song.allocateNoteId(), barTick + tBeat * 2, tBeat - 20, tr.channel, rootB, 92, false});
+                    tr.notes.push_back({song.allocateNoteId(), barTick + tBeat * 3, tBeat - 20, tr.channel, fifthB, 88, false});
                 } else {
                     tr.notes.push_back({song.allocateNoteId(), barTick, tBeat * 2 - 25, tr.channel, rootB, 96, false});
                     tr.notes.push_back({song.allocateNoteId(), barTick + tBeat * 2, tBeat - 25, tr.channel, fifthB, 86, false});
@@ -2336,9 +2356,27 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
     // Optional local GGUF improvisation splice onto Track 0 (Lead Solo) while keeping all N ensemble instruments locked in!
     bool usedLlm = false;
     if (useLocalLlm && ai.isModelLoaded() && !tracks.empty() && tracks[0].channel != 9) {
+        static const char* kImprovMoods[8] = {
+            "syncopated call-and-response with wide octave leaps",
+            "fast virtuosic runs, grace notes, and expressive phrasing",
+            "lyrical singing melody with unexpected rhythmic pauses",
+            "bluesy chromatic passing tones and swinging triplets",
+            "staccato rhythmic motif building to a soaring high climax",
+            "cascading arpeggio waterfalls across two octaves",
+            "playful melodic inversion and off-beat accents",
+            "high-register sparkling ornaments and dramatic dynamic swells"
+        };
+        const int improvStyleIdx = static_cast<int>((phraseIndex + (nextRand() % 7)) % 8);
+        const int regLow = (phraseIndex % 3 == 0) ? 58 : ((phraseIndex % 3 == 1) ? 64 : 69);
+        const int regHigh = regLow + 22;
+        const float improvTemp = 1.05f + static_cast<float>(nextRand() % 16) * 0.01f;
+
         CompositionRequest llmReq;
-        llmReq.prompt = prompt + " (live phrase #" + std::to_string(phraseIndex + 1) + ", soloist: " + activeSlots[0].name + ")";
+        llmReq.prompt = prompt + " — Improvise a completely NEW, non-repeating live solo (" +
+                        kImprovMoods[improvStyleIdx] + ", register MIDI " + std::to_string(regLow) + "-" + std::to_string(regHigh) +
+                        ", live take #" + std::to_string(phraseIndex + 1) + ")";
         llmReq.genre = plan.style;
+        llmReq.mood = kImprovMoods[improvStyleIdx];
         llmReq.bpm = plan.bpm;
         llmReq.keyRootPc = plan.keyRootPc;
         llmReq.scale = plan.scale;
@@ -2347,21 +2385,57 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
         llmReq.includeDrums = false;
         llmReq.gmPrograms = {activeSlots[0].program};
         llmReq.chordProgression = plan.chordProgression;
-        llmReq.variationSeed = seed;
+        llmReq.grooveStyle = improvStyleIdx;
+        llmReq.variationSeed = freshRandomSeed() ^ (phraseIndex * 0x9e3779b9u);
 
         MidiSong llmSolo;
-        std::string msg;
-        if (composeSong(ai, llmReq, llmSolo, msg, usedLlm) && usedLlm && !llmSolo.tracks.empty() && llmSolo.tracks[0].notes.size() >= 6) {
+        bool parsed = false;
+        const bool specialist = isMidiTokenSpecialistModel(ai.activeMeta());
+        if (specialist) {
+            std::string msg;
+            parsed = composeSong(ai, llmReq, llmSolo, msg, usedLlm) && usedLlm;
+        } else {
+            // Fast 480-token high-temperature live solo generation so Qwen2.5-7B finishes well before phrase end
+            std::ostringstream sys, up;
+            sys << "You are a live improvising " << activeSlots[0].name << " soloist. Output ONLY valid JSON: "
+                << "{\"title\":\"Solo\",\"bpm\":" << static_cast<int>(plan.bpm)
+                << ",\"tracks\":[{\"name\":\"Solo\",\"channel\":0,\"program\":" << static_cast<int>(activeSlots[0].program)
+                << ",\"notes\":[{\"pitch\":67,\"start_beat\":0.0,\"dur_beats\":0.5,\"vel\":96}]}]}. "
+                << "Never repeat previous phrases; invent fresh rhythms, syncopation, and melodic contours.";
+            up << "Improvise an " << totalBars << "-bar (" << (totalBars * 4) << " beats) solo at "
+               << static_cast<int>(plan.bpm) << " BPM in " << MusicTheory::pitchClassName(plan.keyRootPc) << " " << plan.scale
+               << " (" << plan.style << "). Style: " << kImprovMoods[improvStyleIdx]
+               << ". Range MIDI " << regLow << "-" << regHigh << ". Variation #" << (llmReq.variationSeed % 10000)
+               << ". Prompt: " << prompt;
+            auto r = ai.generateSync(sys.str(), up.str(), nullptr, /*enforceJsonGrammar=*/true,
+                                     /*maxTokensOverride=*/480, improvTemp, llmReq.variationSeed);
+            std::string perr;
+            if (r.success && parseStructuredSongJson(r.text, llmReq, llmSolo, perr)) {
+                parsed = true;
+                usedLlm = true;
+            }
+        }
+
+        if (parsed && !llmSolo.tracks.empty() && llmSolo.tracks[0].notes.size() >= 8) {
             MidiTrack mergedSolo = tracks[0];
             bool soloKeyboard = (activeSlots.size() == 1 && activeSlots[0].program <= 7);
-            if (!soloKeyboard) mergedSolo.notes.clear();
-            else {
+            const uint64_t maxTicks = static_cast<uint64_t>(totalBars) * tBar;
+            uint64_t llmMaxTick = 0;
+            for (const auto& n : llmSolo.tracks[0].notes) {
+                if (n.startTick < maxTicks) llmMaxTick = std::max(llmMaxTick, n.endTick());
+            }
+            if (!soloKeyboard) {
+                // Keep theory-engine tail notes after llmMaxTick so the solo never drops silent mid-phrase
                 mergedSolo.notes.erase(
                     std::remove_if(mergedSolo.notes.begin(), mergedSolo.notes.end(),
-                                   [](const MidiNote& n) { return n.pitch >= 60; }),
+                                   [llmMaxTick](const MidiNote& n) { return n.startTick < llmMaxTick; }),
+                    mergedSolo.notes.end());
+            } else {
+                mergedSolo.notes.erase(
+                    std::remove_if(mergedSolo.notes.begin(), mergedSolo.notes.end(),
+                                   [llmMaxTick](const MidiNote& n) { return n.pitch >= 60 && n.startTick < llmMaxTick; }),
                     mergedSolo.notes.end());
             }
-            const uint64_t maxTicks = static_cast<uint64_t>(totalBars) * tBar;
             for (auto n : llmSolo.tracks[0].notes) {
                 if (n.startTick >= maxTicks) continue;
                 n.id = song.allocateNoteId();

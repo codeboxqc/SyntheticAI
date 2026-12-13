@@ -135,11 +135,17 @@ void MidiSequencer::advanceAudio(double dtSec, const DispatchFn& dispatch,
 
     audioSec_ = nextSec;
     if (audioSec_ >= effectiveEnd && effectiveEnd > 0.0) {
-        allNotesOffFn();
-        resetActiveCounts();
         if (looping) {
+            allNotesOffFn();
+            resetActiveCounts();
             repositionCursor(loopStart);
+        } else if (liveHoldAtEnd_.load(std::memory_order_acquire)) {
+            // Live AI Jam continuous mode: hold seamlessly at effectiveEnd without stopping or resetting to 0.0
+            audioSec_ = effectiveEnd;
+            playheadSec_.store(audioSec_, std::memory_order_release);
         } else {
+            allNotesOffFn();
+            resetActiveCounts();
             playing_.store(false, std::memory_order_release);
             repositionCursor(0.0);
         }

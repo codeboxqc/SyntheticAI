@@ -122,6 +122,39 @@ bool StudioUI::loadLocalModelEntry(ModelManager& models, LibInferEngine& ai, con
     return false;
 }
 
+void StudioUI::loadLocalModelEntryAsync(ModelManager& models, LibInferEngine& ai, const ManagedModelEntry& m) {
+    if (aiJobRunning_.load(std::memory_order_acquire)) {
+        setStatus("AI is busy — please wait or click Cancel AI first.");
+        return;
+    }
+    InferConfig cfg;
+    cfg.modelPath = m.meta.filePath;
+    cfg.inferCliPath = inferCliBuf_;
+    cfg.contextLength = static_cast<uint32_t>(modelCtx_);
+    cfg.kvQuant = static_cast<KvCacheQuant>(modelKvIdx_);
+    cfg.gpuLayers = modelManualNgl_;
+    GgufMetadata meta = m.meta;
+    MemoryEstimate est = m.estimate;
+
+    modelLoadingOverlayActive_ = true;
+    modelLoadingName_ = meta.fileName;
+    startAsyncAiJob(ai, "Loading " + meta.fileName, [this, &ai, cfg, meta, est]() {
+        std::string err;
+        bool ok = ai.loadModel(cfg, meta, est, err);
+        return [this, ok, err, meta](AudioEngine&, ModelManager& mm, StudioProject&) {
+            modelLoadingOverlayActive_ = false;
+            if (ok) {
+                mm.markModelLoaded(meta.filePath, true);
+                paths_.saveLastModelPath(meta.filePath);
+                setStatus("Loaded GGUF: " + meta.fileName + " (" + meta.architecture + "/" + meta.quantization + ")");
+            } else {
+                mm.markModelLoaded(meta.filePath, false);
+                setStatus("Failed to load " + meta.fileName + ": " + err);
+            }
+        };
+    });
+}
+
 void StudioUI::startAsyncAiJob(
     LibInferEngine& ai, const std::string& label,
     std::function<std::function<void(AudioEngine&, ModelManager&, StudioProject&)>()> workFn) {
@@ -499,7 +532,7 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
                 for (int i = 0; i < static_cast<int>(navLocals.size()); ++i) {
                     bool sel = (i == curIdx);
                     if (ImGui::Selectable(navLocals[i].meta.fileName.c_str(), sel)) {
-                        loadLocalModelEntry(models, ai, navLocals[i]);
+                        loadLocalModelEntryAsync(models, ai, navLocals[i]);
                     }
                 }
                 ImGui::EndCombo();
@@ -511,6 +544,19 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
         ImGui::TextWrapped("%.1f MiB/s", models.downloadSpeedMBps());
     }
     ImGui::End();
+
+    // Anime loading overlay when switching / loading a GGUF model into memory in background
+    if (modelLoadingOverlayActive_) {
+        if (aiJobRunning_.load(std::memory_order_acquire)) {
+            renderAnimeLoadingOverlay(nowSec, dpiScale,
+                                      "Loading AI Model into Memory: " + modelLoadingName_,
+                                      "Allocating GGUF weights & KV cache in background (UI stays responsive)...",
+                                      -1.0f, &modelLoadingOverlayActive_, "Continue in Background",
+                                      "##ModelSwitchAnimeOverlay");
+        } else {
+            modelLoadingOverlayActive_ = false;
+        }
+    }
 
     // Main Docked Workspace Panel — wrapped text + horizontal/vertical scrolling + auto-scroll feed
     ImGui::Begin("Studio Workspace", nullptr, ImGuiWindowFlags_HorizontalScrollbar);
@@ -1719,7 +1765,7 @@ void StudioUI::renderModelManager(ModelManager& models, LibInferEngine& ai) {
                 bool sel = (i == activeIdx);
                 std::string rowLbl = locals[i].meta.fileName + " (" + locals[i].meta.quantization + ")";
                 if (ImGui::Selectable(rowLbl.c_str(), sel)) {
-                    loadLocalModelEntry(models, ai, locals[i]);
+                    loadLocalModelEntryAsync(models, ai, locals[i]);
                 }
                 if (sel) ImGui::SetItemDefaultFocus();
             }
@@ -1765,7 +1811,7 @@ void StudioUI::renderModelManager(ModelManager& models, LibInferEngine& ai) {
             } else {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.58f, 0.36f, 1.0f));
                 if (ImGui::Button("Load", ImVec2(88, 0))) {
-                    loadLocalModelEntry(models, ai, locals[localIdx]);
+                    loadLocalModelEntryAsync(models, ai, locals[localIdx]);
                 }
                 ImGui::PopStyleColor();
             }
@@ -1907,7 +1953,7 @@ void StudioUI::renderModelManager(ModelManager& models, LibInferEngine& ai) {
             ImGui::TableSetColumnIndex(6); ImGui::Text("%.1f tok/s", m.lastTokensPerSec);
             ImGui::TableSetColumnIndex(7);
             if (ImGui::SmallButton(("Load##m" + std::to_string(i)).c_str())) {
-                loadLocalModelEntry(models, ai, m);
+                loadLocalModelEntryAsync(models, ai, m);
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!m.loaded || aiJobRunning_.load(std::memory_order_acquire));
@@ -2129,9 +2175,9 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
         setStatus(statusNote);
     };
 
-    // 1. If a pre-generated phrase is ready and we are within 10s of the end, append it seamlessly ahead of time!
+    // 1. If a pre-generated phrase is ready and we are within 14s of the end, append it seamlessly ahead of time!
     bool didAppend = false;
-    if (remSec < 10.0) {
+    if (remSec < 14.0) {
         MidiSong nextSong;
         std::string nextStatus;
         bool ready = false;
@@ -2151,10 +2197,14 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
         }
     }
 
-    // 2. Safety net: if remaining playback drops below 3.0s while the local LLM is still thinking,
+    // 2. Safety net: if remaining playback drops below 6.0s while the local LLM is still thinking,
     //    instantly generate and append a seamless 4-bar bridge phrase (<1 ms) so Live Jam NEVER stops!
-    if (!didAppend && remSec < 3.0) {
-        LiveJamPlan planCopy = liveJamPlan_;
+    if (!didAppend && remSec < 6.0) {
+        LiveJamPlan planCopy;
+        {
+            std::lock_guard<std::mutex> lk(liveJamMtx_);
+            planCopy = liveJamPlan_;
+        }
         MidiSong bridge;
         std::string st;
         AiComposer::composeLiveJamEnsemblePhrase(ai, planCopy, liveJamPromptBuf_, liveJamComplexity_,
@@ -2164,21 +2214,32 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
 
     // 3. Keep the next phrase pre-generated in the background so it is always ready before the playhead arrives
     bool needFetch = false;
+    bool needsLlmPlan = false;
+    LiveJamPlan planSnap;
     {
         std::lock_guard<std::mutex> lk(liveJamMtx_);
         if (!liveJamHasNext_ && !liveJamFetchingNext_) {
             needFetch = true;
             liveJamFetchingNext_ = true;
+            needsLlmPlan = liveJamNeedsLlmPlan_;
+            liveJamNeedsLlmPlan_ = false;
+            planSnap = liveJamPlan_;
         }
     }
     if (needFetch) {
         if (liveJamThread_.joinable()) liveJamThread_.join();
         std::string promptSnap = liveJamPromptBuf_;
-        LiveJamPlan planSnap = liveJamPlan_;
         float compSnap = liveJamComplexity_;
+        int engModeSnap = liveJamEngineMode_;
         uint32_t idx = liveJamPhraseIdx_++;
         bool useLlm = liveJamUseLlm_ && ai.isModelLoaded() && !aiJobRunning_.load(std::memory_order_acquire);
-        liveJamThread_ = std::thread([this, &ai, promptSnap, planSnap, compSnap, idx, useLlm]() {
+        liveJamThread_ = std::thread([this, &ai, promptSnap, planSnap, compSnap, engModeSnap, idx, useLlm, needsLlmPlan]() mutable {
+            if (needsLlmPlan && useLlm) {
+                LiveJamPlan llmPlan = AiComposer::planLiveJamFromPrompt(ai, promptSnap, true, engModeSnap);
+                std::lock_guard<std::mutex> lk(liveJamMtx_);
+                liveJamPlan_ = llmPlan;
+                planSnap = llmPlan;
+            }
             MidiSong phrase;
             std::string st;
             AiComposer::composeLiveJamEnsemblePhrase(ai, planSnap, promptSnap, compSnap, idx, useLlm, phrase, st, 8);
@@ -2461,34 +2522,42 @@ void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioPro
 
     // Show what the AI autonomously planned from the prompt
     static const char* kKeyNames[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+    LiveJamPlan planView;
+    {
+        std::lock_guard<std::mutex> lk(liveJamMtx_);
+        planView = liveJamPlan_;
+    }
     textColoredWrapped(ImVec4(0.65f, 0.88f, 1.0f, 1.0f),
                        "AI Auto-Director (%zu Instruments): %s  |  %.0f BPM  |  %s %s  |  Band: %s",
-                       liveJamPlan_.instruments.size(), liveJamPlan_.style.c_str(), liveJamPlan_.bpm,
-                       kKeyNames[liveJamPlan_.keyRootPc % 12], liveJamPlan_.scale.c_str(),
-                       liveJamPlan_.summaryInstruments().c_str());
+                       planView.instruments.size(), planView.style.c_str(), planView.bpm,
+                       kKeyNames[planView.keyRootPc % 12], planView.scale.c_str(),
+                       planView.summaryInstruments().c_str());
 
     ImGui::Separator();
     if (!liveJamActive_) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.65f, 0.35f, 1.0f));
         if (ImGui::Button("START LIVE PERFORMANCE", ImVec2(235, 38))) {
-            liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, true, liveJamEngineMode_);
+            LiveJamPlan fastPlan = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
             liveJamPhraseIdx_ = 0;
             {
                 std::lock_guard<std::mutex> lk(liveJamMtx_);
+                liveJamPlan_ = fastPlan;
                 liveJamHasNext_ = false;
+                liveJamNeedsLlmPlan_ = (liveJamUseLlm_ && ai.isModelLoaded());
             }
             MidiSong firstPhrase;
             std::string st;
-            AiComposer::composeLiveJamEnsemblePhrase(ai, liveJamPlan_, liveJamPromptBuf_, liveJamComplexity_,
+            AiComposer::composeLiveJamEnsemblePhrase(ai, fastPlan, liveJamPromptBuf_, liveJamComplexity_,
                                                      liveJamPhraseIdx_++, false, firstPhrase, st, 8);
-            firstPhrase.title = "Live AI Jam — " + liveJamPlan_.style;
+            firstPhrase.title = "Live AI Jam — " + fastPlan.style;
             proj.song = std::move(firstPhrase);
             syncSongToAudio(audio, proj.song);
             audio.sequencer().setLoop(false);
+            audio.sequencer().setLiveHoldAtEnd(true);
             audio.sequencer().restart();
             pianoRoll_.focusOnSong(proj.song);
             liveJamActive_ = true;
-            setStatus("Live AI Performance STARTED! (" + st + ") — recording every note so you can Save to MIDI anytime!");
+            setStatus("Live AI Performance STARTED! (" + st + ") — AI improvising continuously in background!");
         }
         ImGui::PopStyleColor();
     } else {
@@ -2496,6 +2565,7 @@ void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioPro
         if (ImGui::Button("STOP LIVE PERFORMANCE", ImVec2(235, 38))) {
             liveJamActive_ = false;
             ai.cancelGeneration();
+            audio.sequencer().setLiveHoldAtEnd(false);
             audio.sequencer().stop();
             audio.sendAllNotesOff();
             setStatus("Live AI Performance stopped — full session preserved! Click 'SAVE CREATION TO MIDI' to export.");
@@ -2503,11 +2573,15 @@ void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioPro
         ImGui::PopStyleColor();
         flowSameLine(205.0f);
         if (ImGui::Button("Apply Prompt Edit Now", ImVec2(195, 38))) {
-            liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
-            std::lock_guard<std::mutex> lk(liveJamMtx_);
-            liveJamHasNext_ = false;
-            setStatus("AI updated live band (" + std::to_string(liveJamPlan_.instruments.size()) +
-                      " instruments: " + liveJamPlan_.summaryInstruments() + ") — transitioning smoothly!");
+            LiveJamPlan fastPlan = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
+            {
+                std::lock_guard<std::mutex> lk(liveJamMtx_);
+                liveJamPlan_ = fastPlan;
+                liveJamHasNext_ = false;
+                liveJamNeedsLlmPlan_ = (liveJamUseLlm_ && ai.isModelLoaded());
+            }
+            setStatus("AI updated live band (" + std::to_string(fastPlan.instruments.size()) +
+                      " instruments: " + fastPlan.summaryInstruments() + ") — evolving in background!");
         }
     }
 
