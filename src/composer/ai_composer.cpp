@@ -2438,6 +2438,9 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
             }
             for (auto n : llmSolo.tracks[0].notes) {
                 if (n.startTick >= maxTicks) continue;
+                uint64_t maxDur = maxTicks - n.startTick;
+                if (maxDur < 60) continue;
+                n.durationTicks = std::clamp<uint64_t>(n.durationTicks, 60, maxDur);
                 n.id = song.allocateNoteId();
                 n.channel = tracks[0].channel;
                 if (soloKeyboard && n.pitch < 60) n.pitch = static_cast<uint8_t>(std::min(90, n.pitch + 12));
@@ -2449,7 +2452,17 @@ bool AiComposer::composeLiveJamEnsemblePhrase(LibInferEngine& ai, const LiveJamP
         }
     }
 
+    const uint64_t phraseMaxTicks = static_cast<uint64_t>(totalBars) * tBar;
     for (auto& tr : tracks) {
+        for (auto& n : tr.notes) {
+            if (n.startTick < phraseMaxTicks && n.endTick() > phraseMaxTicks) {
+                n.durationTicks = std::max<uint64_t>(60, phraseMaxTicks - n.startTick);
+            }
+        }
+        tr.notes.erase(
+            std::remove_if(tr.notes.begin(), tr.notes.end(),
+                           [phraseMaxTicks](const MidiNote& n) { return n.startTick >= phraseMaxTicks; }),
+            tr.notes.end());
         if (!tr.notes.empty()) song.tracks.push_back(std::move(tr));
     }
     outPhrase = std::move(song);

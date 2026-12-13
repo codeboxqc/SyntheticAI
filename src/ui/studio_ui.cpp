@@ -2136,11 +2136,16 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
                                  (proj.song.timeSigs.empty() ? 4 : proj.song.timeSigs.front().numerator);
     double remSec = seq.durationSeconds() - seq.currentSeconds();
 
-    // Helper: seamlessly append a new phrase onto the live song at the exact next bar boundary — ZERO stop, ZERO cut-off!
-    auto appendPhraseSeamlessly = [&](const MidiSong& phrase, const std::string& statusNote) {
-        uint64_t rawEnd = proj.song.totalTicks();
-        uint64_t appendTick = ((rawEnd + ticksPerBar - 1) / std::max<uint64_t>(1, ticksPerBar)) * ticksPerBar;
-        if (appendTick == 0) appendTick = ticksPerBar;
+    // Helper: seamlessly append a new phrase onto the live song at the exact bar boundary — ZERO stop, ZERO silence gap!
+    auto appendPhraseSeamlessly = [&](const MidiSong& phrase, int phraseBars, const std::string& statusNote) {
+        uint64_t appendTick = liveJamEndTick_;
+        if (appendTick == 0) {
+            uint64_t rawEnd = proj.song.totalTicks();
+            appendTick = ((rawEnd + ticksPerBar - 1) / std::max<uint64_t>(1, ticksPerBar)) * ticksPerBar;
+            if (appendTick == 0) appendTick = ticksPerBar;
+        }
+        uint64_t phraseTicks = static_cast<uint64_t>(std::max(1, phraseBars)) * ticksPerBar;
+        liveJamEndTick_ = appendTick + phraseTicks;
 
         // Match or add tracks cleanly without disturbing playing voices
         for (const auto& srcTrk : phrase.tracks) {
@@ -2161,6 +2166,10 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
             dstTrk->program = srcTrk.program;
             dstTrk->engine = srcTrk.engine;
             for (auto n : srcTrk.notes) {
+                if (n.startTick >= phraseTicks) continue;
+                if (n.startTick + n.durationTicks > phraseTicks) {
+                    n.durationTicks = std::max<uint64_t>(60, phraseTicks - n.startTick);
+                }
                 n.id = proj.song.allocateNoteId();
                 n.startTick += appendTick;
                 dstTrk->notes.push_back(n);
@@ -2180,26 +2189,28 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
     if (remSec < 14.0) {
         MidiSong nextSong;
         std::string nextStatus;
+        int nextBars = 8;
         bool ready = false;
         {
             std::lock_guard<std::mutex> lk(liveJamMtx_);
             if (liveJamHasNext_) {
                 nextSong = std::move(liveJamNextPhrase_);
                 nextStatus = liveJamNextStatus_;
+                nextBars = liveJamNextBars_;
                 liveJamHasNext_ = false;
                 ready = true;
             }
         }
         if (ready) {
-            appendPhraseSeamlessly(nextSong, nextStatus);
+            appendPhraseSeamlessly(nextSong, nextBars, nextStatus);
             didAppend = true;
             remSec = seq.durationSeconds() - seq.currentSeconds();
         }
     }
 
-    // 2. Safety net: if remaining playback drops below 6.0s while the local LLM is still thinking,
-    //    instantly generate and append a seamless 4-bar bridge phrase (<1 ms) so Live Jam NEVER stops!
-    if (!didAppend && remSec < 6.0) {
+    // 2. Safety net: if remaining playback drops below 8.0s while the local LLM is still thinking,
+    //    instantly generate and append a seamless 4-bar bridge phrase (<1 ms) so Live Jam NEVER stops or goes silent!
+    if (!didAppend && remSec < 8.0) {
         LiveJamPlan planCopy;
         {
             std::lock_guard<std::mutex> lk(liveJamMtx_);
@@ -2209,7 +2220,7 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
         std::string st;
         AiComposer::composeLiveJamEnsemblePhrase(ai, planCopy, liveJamPromptBuf_, liveJamComplexity_,
                                                  liveJamPhraseIdx_++, false, bridge, st, 4);
-        appendPhraseSeamlessly(bridge, st + " (Seamless Bridge)");
+        appendPhraseSeamlessly(bridge, 4, st + " (Seamless Bridge)");
     }
 
     // 3. Keep the next phrase pre-generated in the background so it is always ready before the playhead arrives
@@ -2246,6 +2257,7 @@ void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject
             std::lock_guard<std::mutex> lk(liveJamMtx_);
             liveJamNextPhrase_ = std::move(phrase);
             liveJamNextStatus_ = st;
+            liveJamNextBars_ = 8;
             liveJamHasNext_ = true;
             liveJamFetchingNext_ = false;
         });
@@ -2539,11 +2551,12 @@ void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioPro
         if (ImGui::Button("START LIVE PERFORMANCE", ImVec2(235, 38))) {
             LiveJamPlan fastPlan = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
             liveJamPhraseIdx_ = 0;
+            liveJamEndTick_ = static_cast<uint64_t>(8) * static_cast<uint64_t>(proj.song.ppq) * 4;
             {
                 std::lock_guard<std::mutex> lk(liveJamMtx_);
                 liveJamPlan_ = fastPlan;
                 liveJamHasNext_ = false;
-                liveJamNeedsLlmPlan_ = (liveJamUseLlm_ && ai.isModelLoaded());
+                liveJamNeedsLlmPlan_ = false; // Go straight to background solo improvisation so phrase #2 is ready fast!
             }
             MidiSong firstPhrase;
             std::string st;

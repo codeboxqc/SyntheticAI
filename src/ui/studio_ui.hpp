@@ -170,6 +170,8 @@ private:
     bool liveJamNeedsLlmPlan_ = false;
     int liveJamEngineMode_ = 0; // 0=Auto Hybrid (SF2+AdLib+Synth), 1=FluidSynth, 2=AdLib OPL3, 3=Custom Synth
     uint32_t liveJamPhraseIdx_ = 0;
+    uint64_t liveJamEndTick_ = 0;
+    int liveJamNextBars_ = 8;
     float liveJamComplexity_ = 0.78f;
     char liveJamPromptBuf_[1024] = "Play Hotel California style rock ballad";
     char liveJamSavePathBuf_[512] = "exports/live_jam_session.mid";
