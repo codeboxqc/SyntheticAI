@@ -3,6 +3,7 @@
 #include "audio/custom_synth.hpp"
 #include "audio/opl_synth.hpp"
 #include "composer/ai_composer.hpp"
+#include "composer/LiveHelper.h"
 #include "effects/audio_effects.hpp"
 #include "instruments/instrument_bank.hpp"
 #include "midi/midi_file.hpp"
@@ -242,6 +243,15 @@ int main() {
         EXPECT(jamPhrase.tracks.size() >= 2 && jamPhrase.tracks[0].channel == 0 &&
                jamPhrase.tracks[0].notes.size() > 20 && hasDrumsTrack,
                "Live Jam Ensemble outputs expressive tracks (Piano Ch 0 + Beethoven Drums Ch 9)");
+
+        // 8. LiveHelper Autonomous Live Jam Engine (Tests A-H)
+        {
+            LiveHelper liveHelper;
+            std::string liveReport;
+            bool liveOk = liveHelper.RunSelfValidationTests(liveReport);
+            std::cout << liveReport << "\n";
+            EXPECT(liveOk, "LiveHelper::RunSelfValidationTests (Tests A-H) all pass");
+        }
     }
 
     fs::remove_all("test_tmp");

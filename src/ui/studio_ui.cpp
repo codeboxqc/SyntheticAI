@@ -92,15 +92,13 @@ void StudioUI::setStatus(const std::string& msg) {
 }
 
 StudioUI::~StudioUI() {
-    liveJamActive_ = false;
-    if (liveJamThread_.joinable()) liveJamThread_.join();
+    stopLiveJamIfActive();
     if (aiJobThread_.joinable()) aiJobThread_.join();
 }
 
 void StudioUI::shutdown(LibInferEngine& ai) {
-    liveJamActive_ = false;
+    stopLiveJamIfActive();
     ai.cancelGeneration();
-    if (liveJamThread_.joinable()) liveJamThread_.join();
     if (aiJobThread_.joinable()) aiJobThread_.join();
 }
 
@@ -245,6 +243,7 @@ void StudioUI::pumpPendingMidiDialog(AudioEngine& audio, NoteByNoteTrainer& trai
     std::snprintf(filePathBuf_, sizeof(filePathBuf_), "%s", chosen.c_str());
     std::string err;
     if (MidiFileIO::load(chosen, project.song, err)) {
+        stopLiveJamIfActive();
         syncSongToAudio(audio, project.song);
         syncPianoToSongInstrument(audio, piano, project.song);
         pianoRoll_.focusOnSong(project.song);
@@ -262,9 +261,10 @@ void StudioUI::pumpPendingMidiDialog(AudioEngine& audio, NoteByNoteTrainer& trai
 
 void StudioUI::initialize(AudioEngine& audio, ModelManager& models, LibInferEngine& ai,
                           NoteByNoteTrainer& trainer, VirtualPiano& /*piano*/, StudioProject& project,
-                          const StudioPaths& paths, SDL_Window* window) {
+                          const StudioPaths& paths, SDL_Window* window, LiveHelper* liveJam) {
     paths_ = paths;
     sdlWindow_ = window;
+    liveJam_ = liveJam;
     audioDevices_ = audio.listPlaybackDevices();
     std::snprintf(inferCliBuf_, sizeof(inferCliBuf_), "%s", paths_.inferCliPath.c_str());
     std::snprintf(filePathBuf_, sizeof(filePathBuf_), "%s", (paths_.exportsDir / "composition.mid").string().c_str());
@@ -287,8 +287,14 @@ void StudioUI::initialize(AudioEngine& audio, ModelManager& models, LibInferEngi
     syncSongToAudio(audio, project.song);
     trainer.prepareFromSong(project.song);
 
-    // Default Live AI Jam plan autonomously inferred from prompt
-    liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
+    // Configure initial LiveHelper defaults if attached
+    if (liveJam_) {
+        liveJam_->SetEvolutionInterval(static_cast<double>(liveJamEvolIntervalSec_));
+        liveJam_->SetInstrumentCount(liveJamInstCount_);
+        liveJam_->SetEngineMode(liveJamEngineMode_);
+        liveJam_->SetUseLocalLlm(liveJamUseLlm_);
+        liveJam_->SetCreativityConfig(liveJamCreativity_);
+    }
     if (!audio.isStreamOpen()) {
         setStatus("AUDIO WARNING: Could not open audio device (" + audio.lastError() + ") — pick a device in 11. AUDIO SETTINGS.");
     } else if (ai.isModelLoaded()) {
@@ -362,6 +368,24 @@ void StudioUI::syncSongLive(AudioEngine& audio, const MidiSong& song) {
     hasAnalysis_ = false;
 }
 
+void StudioUI::onLiveSongUpdated(const MidiSong& song) {
+    hasAnalysis_ = false;
+    if (song.totalTicks() > 0) {
+        pianoRoll_.focusOnSong(song);
+    }
+}
+
+void StudioUI::onLiveEvolutionNotified(const LiveJamStatus& status) {
+    setStatus("Live Jam Evolution #" + std::to_string(status.evolutionCount) +
+              " — " + status.currentStyleSummary);
+}
+
+void StudioUI::stopLiveJamIfActive() {
+    if (liveJam_ && liveJam_->GetCurrentJamStatus().playbackState != JamPlaybackState::Stopped) {
+        liveJam_->StopLiveJam();
+    }
+}
+
 void StudioUI::renderVisualizerWidget(const AudioTelemetry& telem, float height) {
     ImGui::TextWrapped("Live Stereo Waveform & 32-Band Spectrum | Peak L: %.2f  R: %.2f | Audio Callback: %.1f us",
                        telem.peakL, telem.peakR, telem.callbackUs);
@@ -380,7 +404,6 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
                       double nowSec, float dpiScale) {
     pumpCompletedAiJob(audio, models, project);
     pumpPendingMidiDialog(audio, trainer, piano, project);
-    pumpLiveJam(audio, ai, project);
 
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGuiID dockspaceId = ImGui::GetID("StudioMainDockSpace");
@@ -413,6 +436,7 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
                 openMidiFileDialog(true);
             }
             if (ImGui::MenuItem("New Song")) {
+                stopLiveJamIfActive();
                 project.song = MidiSong{};
                 project.song.tracks.push_back({"Grand Piano", 0, 0, SynthEngineType::FluidSynth});
                 syncSongToAudio(audio, project.song);
@@ -442,6 +466,7 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
             if (ImGui::MenuItem("Recover Autosave", nullptr, false, ProjectManager::hasAutosave(paths_.projectsDir.string()))) {
                 std::string err;
                 if (ProjectManager::loadAutosave(paths_.projectsDir.string(), project, err)) {
+                    stopLiveJamIfActive();
                     audio.effects().setParams(project.effects);
                     syncSongToAudio(audio, project.song);
                     setStatus("Recovered autosaved project!");
@@ -473,12 +498,17 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
             bool playing = seq.isPlaying();
             ImGui::PushStyleColor(ImGuiCol_Button, playing ? ImVec4(0.85f, 0.45f, 0.12f, 1.0f) : ImVec4(0.14f, 0.62f, 0.34f, 1.0f));
             if (ImGui::SmallButton(playing ? "Pause##top" : "Play##top")) {
-                if (playing) seq.pause();
-                else seq.play();
+                if (liveJam_ && liveJam_->GetCurrentJamStatus().playbackState != JamPlaybackState::Stopped) {
+                    if (playing) liveJam_->PauseLiveJam();
+                    else liveJam_->ResumeLiveJam();
+                } else {
+                    if (playing) seq.pause();
+                    else seq.play();
+                }
             }
             ImGui::PopStyleColor();
             if (ImGui::SmallButton("Stop##top")) {
-                liveJamActive_ = false;
+                stopLiveJamIfActive();
                 seq.stop();
                 audio.sendAllNotesOff();
             }
@@ -490,6 +520,7 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
                 openMidiFileDialog(true);
             }
             if (ImGui::SmallButton("Panic##top")) {
+                stopLiveJamIfActive();
                 piano.releaseAll(audio);
                 audio.sendAllNotesOff();
                 midiHw.sendAllNotesOff();
@@ -613,7 +644,7 @@ void StudioUI::render(AudioEngine& audio, MidiHardwareIO& midiHw, ModelManager& 
         case StudioSection::AiMidiAnalyzer:    renderAiMidiAnalyzer(audio, ai, piano, project); break;
         case StudioSection::ModelManager:      renderModelManager(models, ai); break;
         case StudioSection::AudioSettings:     renderAudioSettings(audio, project); break;
-        case StudioSection::LiveAiJam:         renderLiveAiJam(audio, ai, project, nowSec); break;
+        case StudioSection::LiveAiJam:         renderLiveAiJam(audio, ai, trainer, project, nowSec); break;
         case StudioSection::MidiHardware:      renderMidiHardware(audio, midiHw, piano); break;
     }
 
@@ -805,6 +836,7 @@ void StudioUI::renderAiComposer(AudioEngine& audio, LibInferEngine& ai, VirtualP
                 bool ok = AiComposer::composeAutonomousFromPrompt(ai, promptSnap, autoPlan, generated, msg, usedLlm);
                 return [this, ok, autoPlan, generated = std::move(generated), msg, pianoPtr](AudioEngine& a, ModelManager&, StudioProject& p) mutable {
                     if (ok) {
+                        stopLiveJamIfActive();
                         compReq_ = autoPlan;
                         hasLastAutoPlan_ = true;
                         p.song = std::move(generated);
@@ -832,6 +864,7 @@ void StudioUI::renderAiComposer(AudioEngine& audio, LibInferEngine& ai, VirtualP
             bool ok = AiComposer::arrangeOrchestra(ai, songCopy, arr, msg);
             return [this, ok, arr = std::move(arr), msg](AudioEngine& a, ModelManager&, StudioProject& p) mutable {
                 if (ok) {
+                    stopLiveJamIfActive();
                     p.song = std::move(arr);
                     syncSongToAudio(a, p.song);
                     pianoRoll_.focusOnSong(p.song);
@@ -1005,6 +1038,7 @@ void StudioUI::renderNoteTraining(AudioEngine& audio, NoteByNoteTrainer& trainer
             if (ImGui::SliderFloat("Note Timeout (0=Off)", &tout, 0.0f, 15.0f, "%.1fs")) trainer.noteTimeoutSec = tout;
 
             if (ImGui::Button("Prepare & Start Training", ImVec2(190, 32))) {
+                stopLiveJamIfActive();
                 audio.sequencer().stop();
                 if (trainer.prepareFromSong(proj.song)) trainer.start();
             }
@@ -2128,142 +2162,6 @@ void StudioUI::renderAudioSettings(AudioEngine& audio, StudioProject& proj) {
     }
 }
 
-void StudioUI::pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj) {
-    if (!liveJamActive_) return;
-
-    auto& seq = audio.sequencer();
-    const uint64_t ticksPerBar = static_cast<uint64_t>(proj.song.ppq) *
-                                 (proj.song.timeSigs.empty() ? 4 : proj.song.timeSigs.front().numerator);
-    double remSec = seq.durationSeconds() - seq.currentSeconds();
-
-    // Helper: seamlessly append a new phrase onto the live song at the exact bar boundary — ZERO stop, ZERO silence gap!
-    auto appendPhraseSeamlessly = [&](const MidiSong& phrase, int phraseBars, const std::string& statusNote) {
-        uint64_t appendTick = liveJamEndTick_;
-        if (appendTick == 0) {
-            uint64_t rawEnd = proj.song.totalTicks();
-            appendTick = ((rawEnd + ticksPerBar - 1) / std::max<uint64_t>(1, ticksPerBar)) * ticksPerBar;
-            if (appendTick == 0) appendTick = ticksPerBar;
-        }
-        uint64_t phraseTicks = static_cast<uint64_t>(std::max(1, phraseBars)) * ticksPerBar;
-        liveJamEndTick_ = appendTick + phraseTicks;
-
-        // Match or add tracks cleanly without disturbing playing voices
-        for (const auto& srcTrk : phrase.tracks) {
-            MidiTrack* dstTrk = nullptr;
-            for (auto& existing : proj.song.tracks) {
-                if (existing.channel == srcTrk.channel) { dstTrk = &existing; break; }
-            }
-            if (!dstTrk) {
-                MidiTrack nt = srcTrk;
-                nt.notes.clear();
-                proj.song.tracks.push_back(std::move(nt));
-                dstTrk = &proj.song.tracks.back();
-            }
-            if (dstTrk->program != srcTrk.program) {
-                dstTrk->programs.push_back({appendTick, srcTrk.channel, srcTrk.program});
-            }
-            dstTrk->name = srcTrk.name;
-            dstTrk->program = srcTrk.program;
-            dstTrk->engine = srcTrk.engine;
-            for (auto n : srcTrk.notes) {
-                if (n.startTick >= phraseTicks) continue;
-                if (n.startTick + n.durationTicks > phraseTicks) {
-                    n.durationTicks = std::max<uint64_t>(60, phraseTicks - n.startTick);
-                }
-                n.id = proj.song.allocateNoteId();
-                n.startTick += appendTick;
-                dstTrk->notes.push_back(n);
-            }
-        }
-        if (!phrase.tempoMap.empty()) {
-            proj.song.tempoMap.push_back({appendTick, phrase.tempoMap.front().microsecondsPerQuarter});
-        }
-        // Publish lock-free WITHOUT calling restart() or allNotesOff() — audio continues 100% seamlessly!
-        audio.sequencer().compileAndPublish(proj.song);
-        if (!seq.isPlaying()) seq.play();
-        setStatus(statusNote);
-    };
-
-    // 1. If a pre-generated phrase is ready and we are within 14s of the end, append it seamlessly ahead of time!
-    bool didAppend = false;
-    if (remSec < 14.0) {
-        MidiSong nextSong;
-        std::string nextStatus;
-        int nextBars = 8;
-        bool ready = false;
-        {
-            std::lock_guard<std::mutex> lk(liveJamMtx_);
-            if (liveJamHasNext_) {
-                nextSong = std::move(liveJamNextPhrase_);
-                nextStatus = liveJamNextStatus_;
-                nextBars = liveJamNextBars_;
-                liveJamHasNext_ = false;
-                ready = true;
-            }
-        }
-        if (ready) {
-            appendPhraseSeamlessly(nextSong, nextBars, nextStatus);
-            didAppend = true;
-            remSec = seq.durationSeconds() - seq.currentSeconds();
-        }
-    }
-
-    // 2. Safety net: if remaining playback drops below 8.0s while the local LLM is still thinking,
-    //    instantly generate and append a seamless 4-bar bridge phrase (<1 ms) so Live Jam NEVER stops or goes silent!
-    if (!didAppend && remSec < 8.0) {
-        LiveJamPlan planCopy;
-        {
-            std::lock_guard<std::mutex> lk(liveJamMtx_);
-            planCopy = liveJamPlan_;
-        }
-        MidiSong bridge;
-        std::string st;
-        AiComposer::composeLiveJamEnsemblePhrase(ai, planCopy, liveJamPromptBuf_, liveJamComplexity_,
-                                                 liveJamPhraseIdx_++, false, bridge, st, 4);
-        appendPhraseSeamlessly(bridge, 4, st + " (Seamless Bridge)");
-    }
-
-    // 3. Keep the next phrase pre-generated in the background so it is always ready before the playhead arrives
-    bool needFetch = false;
-    bool needsLlmPlan = false;
-    LiveJamPlan planSnap;
-    {
-        std::lock_guard<std::mutex> lk(liveJamMtx_);
-        if (!liveJamHasNext_ && !liveJamFetchingNext_) {
-            needFetch = true;
-            liveJamFetchingNext_ = true;
-            needsLlmPlan = liveJamNeedsLlmPlan_;
-            liveJamNeedsLlmPlan_ = false;
-            planSnap = liveJamPlan_;
-        }
-    }
-    if (needFetch) {
-        if (liveJamThread_.joinable()) liveJamThread_.join();
-        std::string promptSnap = liveJamPromptBuf_;
-        float compSnap = liveJamComplexity_;
-        int engModeSnap = liveJamEngineMode_;
-        uint32_t idx = liveJamPhraseIdx_++;
-        bool useLlm = liveJamUseLlm_ && ai.isModelLoaded() && !aiJobRunning_.load(std::memory_order_acquire);
-        liveJamThread_ = std::thread([this, &ai, promptSnap, planSnap, compSnap, engModeSnap, idx, useLlm, needsLlmPlan]() mutable {
-            if (needsLlmPlan && useLlm) {
-                LiveJamPlan llmPlan = AiComposer::planLiveJamFromPrompt(ai, promptSnap, true, engModeSnap);
-                std::lock_guard<std::mutex> lk(liveJamMtx_);
-                liveJamPlan_ = llmPlan;
-                planSnap = llmPlan;
-            }
-            MidiSong phrase;
-            std::string st;
-            AiComposer::composeLiveJamEnsemblePhrase(ai, planSnap, promptSnap, compSnap, idx, useLlm, phrase, st, 8);
-            std::lock_guard<std::mutex> lk(liveJamMtx_);
-            liveJamNextPhrase_ = std::move(phrase);
-            liveJamNextStatus_ = st;
-            liveJamNextBars_ = 8;
-            liveJamHasNext_ = true;
-            liveJamFetchingNext_ = false;
-        });
-    }
-}
-
 void StudioUI::renderLiveJamInstrumentAnimations(AudioEngine& audio, const MidiSong& song, double nowSec) {
     // Collect ONLY instruments actually in use in the song (non-muted, non-empty tracks), up to 5 animated cards!
     struct ActiveVisSlot {
@@ -2485,132 +2383,141 @@ void StudioUI::renderLiveJamInstrumentAnimations(AudioEngine& audio, const MidiS
     }
 }
 
-void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj, double nowSec) {
+void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& /*ai*/, NoteByNoteTrainer& trainer, StudioProject& proj, double nowSec) {
     textColoredWrapped(ImVec4(0.0f, 0.95f, 0.85f, 1.0f),
-                       "12. LIVE AI JAM — AUTONOMOUS MULTI-INSTRUMENT REAL-TIME BAND (1 TO 15 INSTRUMENTS + SAVE TO MIDI)");
-    ImGui::TextWrapped("Tell the AI how many instruments to use (e.g. 'use 3 instruments', '5 instruments', '10 instruments') OR name any song/style (e.g. 'Play Hotel California') and the AI decides how many & which instruments (FluidSynth, AdLib OPL3, or Custom Synth) all by itself!");
+                       "12. AUTONOMOUS LIVE AI JAM — 25-NOTE MUSICAL DNA + SEAMLESS EVOLUTION");
+
+    if (!liveJam_) {
+        textColoredWrapped(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                           "LiveHelper engine is not attached.");
+        return;
+    }
+
+    // Poll lock-safe snapshot once per frame
+    const LiveJamStatus st = liveJam_->GetCurrentJamStatus();
+    const bool isStopped = (st.playbackState == JamPlaybackState::Stopped);
+    const bool isPlaying = (st.playbackState == JamPlaybackState::Playing);
+    const bool isPaused  = (st.playbackState == JamPlaybackState::Paused);
+    const bool isAutonomous = (st.operatingMode == JamOperatingMode::Autonomous);
+
+    // 1. Mode Indicator Badge + Autonomous Toggle
+    if (isAutonomous) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.78f, 1.0f));
+        ImGui::SmallButton("MODE B: AUTONOMOUS JAM");
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.32f, 0.82f, 1.0f));
+        ImGui::SmallButton("MODE A: USER PROMPT");
+        ImGui::PopStyleColor();
+    }
+    ImGui::SameLine();
+    bool autoToggle = isAutonomous;
+    if (ImGui::Checkbox("Autonomous Mode", &autoToggle)) {
+        if (autoToggle) {
+            liveJam_->EnableAutonomousMode();
+            setStatus("Switched to MODE B: Autonomous Jam.");
+        } else {
+            liveJam_->DisableAutonomousMode();
+            setStatus("Switched to MODE A: User Prompt Mode.");
+        }
+    }
+    ImGui::SameLine();
+    textColoredWrapped(ImVec4(0.75f, 0.88f, 1.0f, 1.0f),
+                       " | State: %s | %s",
+                       isPlaying ? "PLAYING" : (isPaused ? "PAUSED" : "STOPPED"),
+                       st.statusMessage.c_str());
+
     ImGui::Separator();
 
-    ImGui::InputTextMultiline("Live Performance Prompt", liveJamPromptBuf_, sizeof(liveJamPromptBuf_), ImVec2(-1, 68));
+    // 2. Prompt Input + Apply / Clear (Keep Jamming)
+    ImGui::InputTextMultiline("Live Performance Prompt (leave empty for Autonomous)",
+                              liveJamPromptBuf_, sizeof(liveJamPromptBuf_), ImVec2(-1, 60));
 
-    // Quick clickable multi-instrument & song live prompt examples
     static const char* kExamples[] = {
         "Play Hotel California style Spanish guitars rock ballad",
         "Epic anime soundtrack use 5 instruments piano, violin, cello, bass and drums",
         "Neon cyberpunk synthwave use 3 instruments adlib synth, synth bass and drums",
-        "Grand symphonic concert use 10 instruments full orchestra and percussion"
+        "Late night smoky jazz club upright bass and hollowbody guitar"
     };
     static const char* kExBtns[] = {
-        "Play Hotel California (Auto Band)",
-        "Anime 5 Instruments",
-        "AdLib/Synth 3 Instruments",
-        "Symphony 10 Instruments"
+        "Hotel California", "Anime 5-Piece", "Cyberpunk Synth", "Smoky Jazz Duo"
     };
-    ImGui::TextDisabled("Examples:");
+    ImGui::TextDisabled("Quick Prompts:");
     for (int ei = 0; ei < 4; ++ei) {
-        flowSameLine(185.0f);
+        flowSameLine(150.0f);
         if (ImGui::SmallButton(kExBtns[ei])) {
             std::snprintf(liveJamPromptBuf_, sizeof(liveJamPromptBuf_), "%s", kExamples[ei]);
-            liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
+            liveJam_->SetLivePrompt(liveJamPromptBuf_);
         }
     }
 
-    ImGui::Separator();
-    ImGui::SetNextItemWidth(220.0f);
-    ImGui::SliderFloat("Virtuosity", &liveJamComplexity_, 0.1f, 1.0f, "%.2f");
-    flowSameLine(310.0f);
-    static const char* kEngModes[] = {
-        "Auto Hybrid (SF2 + AdLib + Synth)",
-        "FluidSynth SoundFont",
-        "AdLib OPL3 FM Synth",
-        "Custom Subtractive Synth"
-    };
-    ImGui::SetNextItemWidth(240.0f);
-    if (ImGui::Combo("Synth Engine", &liveJamEngineMode_, kEngModes, 4)) {
-        liveJamPlan_ = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
+    if (ImGui::Button("Apply Live Prompt", ImVec2(170, 30))) {
+        liveJam_->SetLivePrompt(liveJamPromptBuf_);
+        setStatus(liveJamPromptBuf_[0] ? "Applied Live Prompt — evolving seamlessly." : "Prompt empty — running in Autonomous Mode.");
     }
-    flowSameLine(200.0f);
-    ImGui::Checkbox("Use Local GGUF Model", &liveJamUseLlm_);
-
-    // Show what the AI autonomously planned from the prompt
-    static const char* kKeyNames[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-    LiveJamPlan planView;
-    {
-        std::lock_guard<std::mutex> lk(liveJamMtx_);
-        planView = liveJamPlan_;
+    flowSameLine(210.0f);
+    if (ImGui::Button("Clear Prompt (Keep Jamming)", ImVec2(215, 30))) {
+        liveJamPromptBuf_[0] = '\0';
+        liveJam_->ClearLivePrompt();
+        setStatus("Cleared prompt — jamming autonomously!");
     }
-    textColoredWrapped(ImVec4(0.65f, 0.88f, 1.0f, 1.0f),
-                       "AI Auto-Director (%zu Instruments): %s  |  %.0f BPM  |  %s %s  |  Band: %s",
-                       planView.instruments.size(), planView.style.c_str(), planView.bpm,
-                       kKeyNames[planView.keyRootPc % 12], planView.scale.c_str(),
-                       planView.summaryInstruments().c_str());
 
     ImGui::Separator();
-    if (!liveJamActive_) {
+
+    // 3. Transport Controls
+    if (isStopped) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.65f, 0.35f, 1.0f));
-        if (ImGui::Button("START LIVE PERFORMANCE", ImVec2(235, 38))) {
-            LiveJamPlan fastPlan = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
-            liveJamPhraseIdx_ = 0;
-            liveJamEndTick_ = static_cast<uint64_t>(8) * static_cast<uint64_t>(proj.song.ppq) * 4;
-            {
-                std::lock_guard<std::mutex> lk(liveJamMtx_);
-                liveJamPlan_ = fastPlan;
-                liveJamHasNext_ = false;
-                liveJamNeedsLlmPlan_ = false; // Go straight to background solo improvisation so phrase #2 is ready fast!
+        if (ImGui::Button("Start Live Jam", ImVec2(175, 38))) {
+            audio.sequencer().stop();
+            audio.sendAllNotesOff();
+            trainer.stop();
+            liveJam_->SetLivePrompt(liveJamPromptBuf_);
+            if (liveJam_->StartLiveJam()) {
+                setStatus("LiveHelper Jam STARTED!");
+            } else {
+                setStatus("Failed to start Live Jam: " + liveJam_->GetCurrentJamStatus().lastError);
             }
-            MidiSong firstPhrase;
-            std::string st;
-            AiComposer::composeLiveJamEnsemblePhrase(ai, fastPlan, liveJamPromptBuf_, liveJamComplexity_,
-                                                     liveJamPhraseIdx_++, false, firstPhrase, st, 8);
-            firstPhrase.title = "Live AI Jam — " + fastPlan.style;
-            proj.song = std::move(firstPhrase);
-            syncSongToAudio(audio, proj.song);
-            audio.sequencer().setLoop(false);
-            audio.sequencer().setLiveHoldAtEnd(true);
-            audio.sequencer().restart();
-            pianoRoll_.focusOnSong(proj.song);
-            liveJamActive_ = true;
-            setStatus("Live AI Performance STARTED! (" + st + ") — AI improvising continuously in background!");
         }
         ImGui::PopStyleColor();
     } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.18f, 0.22f, 1.0f));
-        if (ImGui::Button("STOP LIVE PERFORMANCE", ImVec2(235, 38))) {
-            liveJamActive_ = false;
-            ai.cancelGeneration();
-            audio.sequencer().setLiveHoldAtEnd(false);
-            audio.sequencer().stop();
-            audio.sendAllNotesOff();
-            setStatus("Live AI Performance stopped — full session preserved! Click 'SAVE CREATION TO MIDI' to export.");
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.52f, 0.14f, 1.0f));
+        if (ImGui::Button(isPaused ? "Resume" : "Pause", ImVec2(115, 38))) {
+            if (isPaused) liveJam_->ResumeLiveJam();
+            else liveJam_->PauseLiveJam();
         }
         ImGui::PopStyleColor();
-        flowSameLine(205.0f);
-        if (ImGui::Button("Apply Prompt Edit Now", ImVec2(195, 38))) {
-            LiveJamPlan fastPlan = AiComposer::planLiveJamFromPrompt(ai, liveJamPromptBuf_, false, liveJamEngineMode_);
-            {
-                std::lock_guard<std::mutex> lk(liveJamMtx_);
-                liveJamPlan_ = fastPlan;
-                liveJamHasNext_ = false;
-                liveJamNeedsLlmPlan_ = (liveJamUseLlm_ && ai.isModelLoaded());
-            }
-            setStatus("AI updated live band (" + std::to_string(fastPlan.instruments.size()) +
-                      " instruments: " + fastPlan.summaryInstruments() + ") — evolving in background!");
+
+        flowSameLine(115.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.18f, 0.22f, 1.0f));
+        if (ImGui::Button("Stop", ImVec2(110, 38))) {
+            liveJam_->StopLiveJam();
+            setStatus("Live Jam stopped — session preserved for MIDI export.");
         }
+        ImGui::PopStyleColor();
+
+        flowSameLine(145.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.42f, 0.28f, 0.78f, 1.0f));
+        if (ImGui::Button("Evolve Now", ImVec2(135, 38))) {
+            liveJam_->ForceEvolveNow();
+            setStatus("Forced immediate musical evolution!");
+        }
+        ImGui::PopStyleColor();
     }
 
-    // --- SAVE LIVE CREATION TO MIDI (.mid) — Works during or after 10+ minute live jams! ---
-    flowSameLine(250.0f);
+    flowSameLine(245.0f);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.52f, 0.82f, 1.0f));
-    if (ImGui::Button("SAVE CREATION TO MIDI (.mid)", ImVec2(245, 38))) {
+    if (ImGui::Button("SAVE CREATION TO MIDI (.mid)", ImVec2(235, 38))) {
         std::string resolvedOut = paths_.resolveExeSavePath(liveJamSavePathBuf_, paths_.exportsDir);
         std::snprintf(liveJamSavePathBuf_, sizeof(liveJamSavePathBuf_), "%s", resolvedOut.c_str());
         std::string err;
+        MidiSong snap = !isStopped ? liveJam_->GetLiveSongSnapshot() : proj.song;
+        if (snap.tracks.empty()) snap = proj.song;
         size_t totalNotes = 0;
-        for (const auto& t : proj.song.tracks) totalNotes += t.notes.size();
-        int durSec = static_cast<int>(std::round(proj.song.durationSeconds()));
-        if (MidiFileIO::save(proj.song, resolvedOut, err)) {
-            setStatus("Saved full Live AI Jam (" + std::to_string(durSec / 60) + "m " + std::to_string(durSec % 60) +
-                      "s, " + std::to_string(proj.song.tracks.size()) + " tracks, " + std::to_string(totalNotes) +
+        for (const auto& t : snap.tracks) totalNotes += t.notes.size();
+        int durSec = static_cast<int>(std::round(snap.durationSeconds()));
+        if (MidiFileIO::save(snap, resolvedOut, err)) {
+            setStatus("Saved Live AI Jam (" + std::to_string(durSec / 60) + "m " + std::to_string(durSec % 60) +
+                      "s, " + std::to_string(snap.tracks.size()) + " tracks, " + std::to_string(totalNotes) +
                       " notes) to: " + resolvedOut);
         } else {
             setStatus("Failed to save Live Jam MIDI: " + err);
@@ -2618,23 +2525,193 @@ void StudioUI::renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioPro
     }
     ImGui::PopStyleColor();
 
-    // Live Session Duration / Notes Counter & Export Filename Box
+    // Evolution countdown bar + export path
     {
-        size_t totalNotes = 0;
-        for (const auto& t : proj.song.tracks) totalNotes += t.notes.size();
-        int totSec = static_cast<int>(std::round(proj.song.durationSeconds()));
-        int curSec = static_cast<int>(std::round(audio.sequencer().currentSeconds()));
-        ImGui::SetNextItemWidth(290.0f);
+        float interval = std::max(1.0f, static_cast<float>(st.evolutionIntervalSec));
+        float rem = std::clamp(static_cast<float>(st.secondsUntilNextEvolution), 0.0f, interval);
+        float progress = isStopped ? 0.0f : std::clamp(1.0f - (rem / interval), 0.0f, 1.0f);
+        char overlay[64];
+        std::snprintf(overlay, sizeof(overlay), isStopped ? "Next Evolution: Idle" : "Next Evolution in %.1fs", rem);
+        ImGui::ProgressBar(progress, ImVec2(320.0f, 18.0f), overlay);
+        flowSameLine(300.0f);
+        ImGui::SetNextItemWidth(280.0f);
         ImGui::InputText("MIDI Export Path", liveJamSavePathBuf_, sizeof(liveJamSavePathBuf_));
-        flowSameLine(340.0f);
-        textColoredWrapped(liveJamActive_ ? ImVec4(0.25f, 1.0f, 0.55f, 1.0f) : ImVec4(0.75f, 0.88f, 1.0f, 1.0f),
-                           "%sPlayhead: %d:%02d / Captured Creation: %d:%02d (%zu Tracks, %zu Notes)",
-                           liveJamActive_ ? "[LIVE ON AIR] " : "[READY TO SAVE] ",
-                           curSec / 60, curSec % 60, totSec / 60, totSec % 60,
-                           proj.song.tracks.size(), totalNotes);
     }
 
-    // --- 3 to 5 Small Live Instrument Animations Under START LIVE (Shows ONLY instruments in use!) ---
+    ImGui::Separator();
+
+    // 4. Core Jam Controls
+    ImGui::SetNextItemWidth(200.0f);
+    if (ImGui::SliderFloat("Evolution Interval (s)", &liveJamEvolIntervalSec_, 6.0f, 120.0f, "%.0fs")) {
+        liveJam_->SetEvolutionInterval(static_cast<double>(liveJamEvolIntervalSec_));
+    }
+    flowSameLine(200.0f);
+    ImGui::SetNextItemWidth(160.0f);
+    if (ImGui::SliderInt("Instruments", &liveJamInstCount_, 1, 8)) {
+        liveJam_->SetInstrumentCount(liveJamInstCount_);
+    }
+    flowSameLine(240.0f);
+    static const char* kEngModes[] = {
+        "Auto Hybrid (SF2 + AdLib + Synth)",
+        "FluidSynth SoundFont",
+        "AdLib OPL3 FM Synth",
+        "Custom Subtractive Synth"
+    };
+    ImGui::SetNextItemWidth(230.0f);
+    if (ImGui::Combo("Synth Engine", &liveJamEngineMode_, kEngModes, 4)) {
+        liveJam_->SetEngineMode(liveJamEngineMode_);
+    }
+    flowSameLine(220.0f);
+    if (ImGui::Checkbox("Use Local MIDI Llama (GGUF)", &liveJamUseLlm_)) {
+        liveJam_->SetUseLocalLlm(liveJamUseLlm_);
+    }
+
+    // Optional Quick Overrides (Genre, Tempo, Key / Scale)
+    ImGui::SetNextItemWidth(175.0f);
+    if (ImGui::InputText("Genre Override", liveJamGenreOverrideBuf_, sizeof(liveJamGenreOverrideBuf_))) {
+        liveJam_->SetGenre(liveJamGenreOverrideBuf_);
+    }
+    flowSameLine(180.0f);
+    ImGui::SetNextItemWidth(140.0f);
+    if (ImGui::SliderFloat("BPM (0=Auto)", &liveJamTempoOverride_, 0.0f, 200.0f, "%.0f")) {
+        liveJam_->SetTempo(static_cast<double>(liveJamTempoOverride_));
+    }
+    flowSameLine(170.0f);
+    static const char* kKeyOpts[] = {"Auto", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    ImGui::SetNextItemWidth(110.0f);
+    bool keyChanged = ImGui::Combo("Key", &liveJamKeyIdx_, kKeyOpts, 13);
+    flowSameLine(180.0f);
+    ImGui::SetNextItemWidth(140.0f);
+    bool scaleChanged = ImGui::InputText("Scale Override", liveJamScaleOverrideBuf_, sizeof(liveJamScaleOverrideBuf_));
+    if (keyChanged || scaleChanged) {
+        liveJam_->SetMusicalKey(liveJamKeyIdx_ - 1, liveJamScaleOverrideBuf_);
+    }
+
+    // 5. Collapsible "Creativity & Improvisation DNA" Panel
+    if (ImGui::CollapsingHeader("Creativity & Improvisation DNA")) {
+        if (ImGui::SmallButton("Conservative")) {
+            liveJamCreativity_ = CreativityConfig::Conservative();
+            liveJam_->SetCreativityConfig(liveJamCreativity_);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Balanced")) {
+            liveJamCreativity_ = CreativityConfig::Balanced();
+            liveJam_->SetCreativityConfig(liveJamCreativity_);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Adventurous")) {
+            liveJamCreativity_ = CreativityConfig::Adventurous();
+            liveJam_->SetCreativityConfig(liveJamCreativity_);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Avant-Garde")) {
+            liveJamCreativity_ = CreativityConfig::AvantGarde();
+            liveJam_->SetCreativityConfig(liveJamCreativity_);
+        }
+
+        bool cChanged = false;
+        ImGui::Columns(2, "##creativityCols", false);
+        cChanged |= ImGui::SliderFloat("Randomness",               &liveJamCreativity_.randomness,              0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Creativity",               &liveJamCreativity_.creativity,              0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Musical Complexity",       &liveJamCreativity_.musicalComplexity,       0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Harmonic Experimentation", &liveJamCreativity_.harmonicExperimentation, 0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Rhythmic Experimentation", &liveJamCreativity_.rhythmicExperimentation, 0.0f, 1.0f, "%.2f");
+        ImGui::NextColumn();
+        cChanged |= ImGui::SliderFloat("Instrument Diversity",     &liveJamCreativity_.instrumentDiversity,     0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Genre Diversity",          &liveJamCreativity_.genreDiversity,          0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Motif Preservation",       &liveJamCreativity_.motifPreservation,       0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Musical Continuity",       &liveJamCreativity_.musicalContinuity,       0.0f, 1.0f, "%.2f");
+        cChanged |= ImGui::SliderFloat("Evolution Speed",          &liveJamCreativity_.evolutionSpeed,          0.0f, 1.0f, "%.2f");
+        ImGui::Columns(1);
+        if (cChanged) {
+            liveJam_->SetCreativityConfig(liveJamCreativity_);
+        }
+    }
+
+    ImGui::Separator();
+
+    // 6. Live Telemetry & 25-Note Musical DNA Display
+    const char* inferBadge = st.inferenceInFlight
+                                 ? "Thinking..."
+                                 : (st.lastSectionUsedLocalLlm ? "MIDI Llama" : "Theory DNA");
+    textColoredWrapped(ImVec4(0.55f, 0.92f, 1.0f, 1.0f),
+                       "Style: %s",
+                       st.currentStyleSummary.empty() ? "(Press Start Live Jam to generate)" : st.currentStyleSummary.c_str());
+
+    textColoredWrapped(ImVec4(0.85f, 0.92f, 0.72f, 1.0f),
+                       "Evolution #%u | Sections: %u | Buffer Ahead: %.1fs | Inference: %s (%.1f ms) | Bridges: %u | DNA Score: %.2f",
+                       st.evolutionCount, st.totalSectionsGenerated, st.bufferedAheadSec,
+                       inferBadge, st.lastInferenceMs, st.emergencyBridgesUsed, st.lastDnaAlignmentScore);
+
+    // Active Musicians with explicit roles
+    if (!st.currentInstruments.empty()) {
+        std::string bandStr;
+        for (size_t i = 0; i < st.currentInstruments.size(); ++i) {
+            if (i > 0) bandStr += "  |  ";
+            const auto& inst = st.currentInstruments[i];
+            const char* roleLbl = "Support";
+            switch (inst.role) {
+                case InstrumentRole::Lead:            roleLbl = "Lead"; break;
+                case InstrumentRole::SupportBass:     roleLbl = "Bass Support"; break;
+                case InstrumentRole::SupportChord:    roleLbl = "Chord Support"; break;
+                case InstrumentRole::SupportArpeggio: roleLbl = "Arp Support"; break;
+                case InstrumentRole::SupportCounter:  roleLbl = "Counter Support"; break;
+                case InstrumentRole::SupportPad:      roleLbl = "Pad Support"; break;
+                case InstrumentRole::Percussion:      roleLbl = "Percussion"; break;
+            }
+            bandStr += std::string(roleLbl) + ": " + inst.name;
+        }
+        textColoredWrapped(ImVec4(0.95f, 0.85f, 0.55f, 1.0f), "Active Musicians: %s", bandStr.c_str());
+    }
+
+    // Active 25-Note Musical DNA
+    const MusicalDna25 dna = liveJam_->GetMusicalDna25();
+    if (dna.initialized) {
+        textColoredWrapped(ImVec4(0.75f, 0.82f, 1.0f, 1.0f),
+                           "25-Note Musical DNA: %s", dna.toCompactMusicalSummary().c_str());
+    }
+
+    // Current Auto-Generated Mega Prompt (read-only copyable box)
+    if (!st.activePrompt.empty()) {
+        static char activePromptCopy[2048];
+        std::snprintf(activePromptCopy, sizeof(activePromptCopy), "%s", st.activePrompt.c_str());
+        ImGui::InputTextMultiline("Active Auto-Generated Mega Prompt", activePromptCopy,
+                                  sizeof(activePromptCopy), ImVec2(-1, 56), ImGuiInputTextFlags_ReadOnly);
+    }
+
+    // Section History & Self-Tests
+    if (ImGui::CollapsingHeader("Section History & LiveHelper Self-Tests (Tests A-H)")) {
+        if (ImGui::Button("Run LiveHelper Self-Tests (Tests A-H)", ImVec2(290, 30))) {
+            std::string rep;
+            liveJamSelfTestPassed_ = liveJam_->RunSelfValidationTests(rep);
+            liveJamSelfTestReport_ = std::move(rep);
+            liveJamSelfTestRan_ = true;
+            setStatus(liveJamSelfTestPassed_ ? "LiveHelper Self-Tests A-H PASSED!" : "LiveHelper Self-Tests reported failures.");
+        }
+        if (liveJamSelfTestRan_) {
+            ImGui::SameLine();
+            textColoredWrapped(liveJamSelfTestPassed_ ? ImVec4(0.2f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
+                               liveJamSelfTestPassed_ ? "[ALL PASSED]" : "[FAILED]");
+            static char reportBuf[8192];
+            std::snprintf(reportBuf, sizeof(reportBuf), "%s", liveJamSelfTestReport_.c_str());
+            ImGui::InputTextMultiline("##liveSelfTestReport", reportBuf, sizeof(reportBuf),
+                                      ImVec2(-1, 140), ImGuiInputTextFlags_ReadOnly);
+        }
+
+        auto hist = liveJam_->GetSectionHistory();
+        if (!hist.empty()) {
+            ImGui::TextDisabled("Recent Sections (%zu):", hist.size());
+            for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+                ImGui::BulletText("#%u (Evo %u): %s / %s | %.0f BPM | %.1fs-%.1fs | %s%s",
+                                  it->sectionIndex, it->evolutionIndex,
+                                  it->seed.genre.c_str(), it->seed.mood.c_str(),
+                                  it->seed.tempoBpm, it->startSec, it->endSec,
+                                  it->usedLocalLlm ? "LLM" : "Theory",
+                                  it->wasEmergencyBridge ? " [Bridge]" : "");
+            }
+        }
+    }
+
     ImGui::Separator();
     renderLiveJamInstrumentAnimations(audio, proj.song, nowSec);
 }

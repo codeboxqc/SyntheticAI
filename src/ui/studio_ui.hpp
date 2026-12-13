@@ -2,6 +2,7 @@
 #include "ai/libinfer_engine.hpp"
 #include "audio/audio_engine.hpp"
 #include "composer/ai_composer.hpp"
+#include "composer/LiveHelper.h"
 #include "midi/midi_hardware.hpp"
 #include "models/model_manager.hpp"
 #include "piano/virtual_piano.hpp"
@@ -33,7 +34,8 @@ public:
 
     void initialize(AudioEngine& audio, ModelManager& models, LibInferEngine& ai,
                     NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& project,
-                    const StudioPaths& paths, SDL_Window* window = nullptr);
+                    const StudioPaths& paths, SDL_Window* window = nullptr,
+                    LiveHelper* liveJam = nullptr);
 
     void shutdown(LibInferEngine& ai);
 
@@ -43,6 +45,9 @@ public:
 
     void syncSongToAudio(AudioEngine& audio, const MidiSong& song);
     void syncSongLive(AudioEngine& audio, const MidiSong& song);
+    void onLiveSongUpdated(const MidiSong& song);
+    void onLiveEvolutionNotified(const LiveJamStatus& status);
+    void stopLiveJamIfActive();
 
 private:
     void setStatus(const std::string& msg);
@@ -67,10 +72,9 @@ private:
     void renderAiMidiAnalyzer(AudioEngine& audio, LibInferEngine& ai, VirtualPiano& piano, StudioProject& proj);
     void renderModelManager(ModelManager& models, LibInferEngine& ai);
     void renderAudioSettings(AudioEngine& audio, StudioProject& proj);
-    void renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj, double nowSec);
+    void renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, NoteByNoteTrainer& trainer, StudioProject& proj, double nowSec);
     void renderLiveJamInstrumentAnimations(AudioEngine& audio, const MidiSong& song, double nowSec);
     void renderMidiHardware(AudioEngine& audio, MidiHardwareIO& midiHw, VirtualPiano& piano);
-    void pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
     void renderVisualizerWidget(const AudioTelemetry& telem, float height);
 
     StudioSection activeSection_ = StudioSection::Home;
@@ -162,24 +166,22 @@ private:
     int audioSrIdx_ = 1; // 48000
     int audioBufIdx_ = 2; // 512
 
-    // Menu 12: Live AI Jam multi-instrument continuous performance + MIDI save + animations
-    bool liveJamActive_ = false;
+    // Menu 12: Live AI Jam (powered by LiveHelper Autonomous Live Jam Engine)
+    LiveHelper* liveJam_ = nullptr;
+    float liveJamEvolIntervalSec_ = 30.0f;
+    int liveJamInstCount_ = 2; // Default 2: Lead + Support
+    int liveJamEngineMode_ = 0; // 0=Auto Hybrid, 1=FluidSynth, 2=AdLib OPL3, 3=Custom Synth
     bool liveJamUseLlm_ = true;
-    bool liveJamFetchingNext_ = false;
-    bool liveJamHasNext_ = false;
-    bool liveJamNeedsLlmPlan_ = false;
-    int liveJamEngineMode_ = 0; // 0=Auto Hybrid (SF2+AdLib+Synth), 1=FluidSynth, 2=AdLib OPL3, 3=Custom Synth
-    uint32_t liveJamPhraseIdx_ = 0;
-    uint64_t liveJamEndTick_ = 0;
-    int liveJamNextBars_ = 8;
-    float liveJamComplexity_ = 0.78f;
-    char liveJamPromptBuf_[1024] = "Play Hotel California style rock ballad";
+    char liveJamPromptBuf_[1024] = "";
+    char liveJamGenreOverrideBuf_[128] = "";
+    float liveJamTempoOverride_ = 0.0f;
+    int liveJamKeyIdx_ = 0; // 0 = Auto, 1..12 = C..B
+    char liveJamScaleOverrideBuf_[64] = "";
     char liveJamSavePathBuf_[512] = "exports/live_jam_session.mid";
-    LiveJamPlan liveJamPlan_{};
-    std::mutex liveJamMtx_;
-    MidiSong liveJamNextPhrase_{};
-    std::string liveJamNextStatus_;
-    std::thread liveJamThread_;
+    CreativityConfig liveJamCreativity_ = CreativityConfig::Balanced();
+    std::string liveJamSelfTestReport_;
+    bool liveJamSelfTestRan_ = false;
+    bool liveJamSelfTestPassed_ = false;
 
     // Smooth decay timers for Live Jam 5-instrument animations
     std::array<uint32_t, 16> prevChanTriggers_{};

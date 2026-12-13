@@ -1,6 +1,7 @@
 #pragma once
 #include "ai/libinfer_engine.hpp"
 #include "audio/audio_engine.hpp"
+#include "composer/LiveHelper.h"
 #include "midi/midi_hardware.hpp"
 #include "models/model_manager.hpp"
 #include "piano/virtual_piano.hpp"
@@ -53,7 +54,16 @@ private:
     NoteByNoteTrainer trainer_;
     VirtualPiano piano_;
     StudioProject project_;
+    studio::LiveHelper liveJam_;
     StudioUI ui_;
+
+    // Thread-safe handoff from LiveHelper background threads to main UI thread
+    std::mutex liveCallbackMtx_;
+    MidiSong pendingLiveSong_{};
+    bool hasPendingLiveSong_ = false;
+    LiveJamStatus pendingLiveEvoStatus_{};
+    bool hasPendingLiveEvo_ = false;
+    std::atomic<bool> pendingLiveAllNotesOff_{false};
 };
 
 } // namespace studio

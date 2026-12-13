@@ -307,6 +307,8 @@ add_library(studio_core STATIC
     src/models/model_manager.cpp
     src/ai/libinfer_engine.cpp
     src/composer/ai_composer.cpp
+    src/composer/LiveHelper.cpp
+    src/composer/LiveHelper.h
     src/project/project_manager.cpp
 )
 target_include_directories(studio_core PUBLIC

@@ -160,7 +160,23 @@ bool StudioApp::initialize() {
         }
     };
 
-    ui_.initialize(audio_, models_, ai_, trainer_, piano_, project_, paths_, window_);
+    ui_.initialize(audio_, models_, ai_, trainer_, piano_, project_, paths_, window_, &liveJam_);
+
+    // Wire Autonomous Live Jam Engine (LiveHelper) with strict UI-thread-safe callbacks
+    liveJam_.AttachSystems(&ai_, &audio_.sequencer(), &midiHw_);
+    liveJam_.SetOnSongUpdatedCallback([this](const MidiSong& song) {
+        std::lock_guard<std::mutex> lk(liveCallbackMtx_);
+        pendingLiveSong_ = song;
+        hasPendingLiveSong_ = true;
+    });
+    liveJam_.SetOnEvolutionCallback([this](const LiveJamStatus& st) {
+        std::lock_guard<std::mutex> lk(liveCallbackMtx_);
+        pendingLiveEvoStatus_ = st;
+        hasPendingLiveEvo_ = true;
+    });
+    liveJam_.SetOnAllNotesOffCallback([this]() {
+        pendingLiveAllNotesOff_.store(true, std::memory_order_release);
+    });
 
     // Queue missing default models (MIDI-LLM_Llama-3.2-1B.f16, llama-midi-v9-2.f16, llama-midi-v9-2.Q8_0) automatically!
     models_.queueMissingDefaultModels();
@@ -336,6 +352,42 @@ void StudioApp::run() {
 
         trainer_.update(nowSec);
 
+        // Drain thread-safe LiveHelper callbacks onto main UI thread before rendering
+        if (pendingLiveAllNotesOff_.exchange(false, std::memory_order_acquire)) {
+            audio_.sendAllNotesOff();
+        }
+        {
+            MidiSong updatedSong;
+            bool applySong = false;
+            {
+                std::lock_guard<std::mutex> lk(liveCallbackMtx_);
+                if (hasPendingLiveSong_) {
+                    updatedSong = std::move(pendingLiveSong_);
+                    hasPendingLiveSong_ = false;
+                    applySong = true;
+                }
+            }
+            if (applySong) {
+                project_.song = std::move(updatedSong);
+                ui_.onLiveSongUpdated(project_.song);
+            }
+        }
+        {
+            LiveJamStatus evoSt;
+            bool applyEvo = false;
+            {
+                std::lock_guard<std::mutex> lk(liveCallbackMtx_);
+                if (hasPendingLiveEvo_) {
+                    evoSt = std::move(pendingLiveEvoStatus_);
+                    hasPendingLiveEvo_ = false;
+                    applyEvo = true;
+                }
+            }
+            if (applyEvo) {
+                ui_.onLiveEvolutionNotified(evoSt);
+            }
+        }
+
         if (nowSec - lastAutosaveSec_ >= 60.0) {
             ProjectManager::saveAutosave(project_, paths_.projectsDir.string());
             lastAutosaveSec_ = nowSec;
@@ -380,6 +432,7 @@ void StudioApp::shutdown() {
     if (isShutDown_) return;
     isShutDown_ = true;
 
+    liveJam_.StopLiveJam();
     ui_.shutdown(ai_);
     models_.cancelDownload();
     ai_.cancelGeneration();
