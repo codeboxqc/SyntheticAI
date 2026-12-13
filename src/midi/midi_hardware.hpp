@@ -99,16 +99,23 @@ private:
     std::mutex outMtx_;
 
     // Opaque native handles
-    void* nativeSeq_ = nullptr;   // ALSA snd_seq_t* / CoreMIDI client
-    int nativeInPort_ = -1;       // ALSA local input port id
-    int nativeOutPort_ = -1;      // ALSA local output port id
+#ifdef _WIN32
+    void* nativeInHandle_ = nullptr;  // WinMM HMIDIIN
+    void* nativeOutHandle_ = nullptr; // WinMM HMIDIOUT
+#elif defined(__APPLE__)
+    void* nativeSeq_ = nullptr;       // CoreMIDI client
+    void* nativeInHandle_ = nullptr;  // CoreMIDI input port
+    void* nativeOutHandle_ = nullptr; // CoreMIDI output port
+    uint64_t nativeDestRef_ = 0;      // CoreMIDI destination endpoint
+#elif defined(STUDIO_HAS_ALSA)
+    void* nativeSeq_ = nullptr;       // ALSA snd_seq_t*
+    int nativeInPort_ = -1;           // ALSA local input port id
+    int nativeOutPort_ = -1;          // ALSA local output port id
     int subInClient_ = -1;
     int subInPort_ = -1;
     int subOutClient_ = -1;
     int subOutPort_ = -1;
-    void* nativeInHandle_ = nullptr;  // WinMM HMIDIIN / CoreMIDI port
-    void* nativeOutHandle_ = nullptr; // WinMM HMIDIOUT / CoreMIDI port
-    uint64_t nativeDestRef_ = 0;      // CoreMIDI destination endpoint
+#endif
 };
 
 } // namespace studio

@@ -8,6 +8,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -176,7 +177,9 @@ void LibInferEngine::setLastParseNote(const std::string& note) {
 InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const std::string& userPrompt,
                                          const std::function<void(const std::string&)>& onToken,
                                          bool enforceJsonGrammar,
-                                         int maxTokensOverride) {
+                                         int maxTokensOverride,
+                                         float temperatureOverride,
+                                         uint32_t seedOverride) {
     InferResult res;
     if (!loaded_.load(std::memory_order_acquire)) {
         res.error = "No GGUF model is currently loaded.";
@@ -187,10 +190,18 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
     cancel_.store(false, std::memory_order_release);
     auto t0 = std::chrono::steady_clock::now();
     const int effMaxTokens = (maxTokensOverride > 0) ? maxTokensOverride : activeCfg_.maxTokens;
+    const float effTemp = (temperatureOverride > 0.0f) ? temperatureOverride : activeCfg_.temperature;
 
 #ifdef STUDIO_HAS_LIBINFER_DIRECT
     auto* ctx = static_cast<infer_ctx*>(directCtx_);
     (void)infer_memory_clear(ctx);
+    {
+        infer_sampler_params sp = infer_sampler_default_params();
+        sp.temperature = effTemp;
+        sp.repeat_penalty = 1.08f;
+        sp.seed = seedOverride;
+        (void)infer_set_sampler(ctx, &sp);
+    }
     if (enforceJsonGrammar) {
         (void)infer_set_grammar(ctx, kJsonObjectGbnf);
     } else {
@@ -261,7 +272,8 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
         << " -c " << activeCfg_.contextLength
         << " -n " << effMaxTokens
         << " -ngl " << activeCfg_.gpuLayers
-        << " --temp " << activeCfg_.temperature;
+        << " --temp " << effTemp;
+    (void)seedOverride;
     FILE* pipe = _popen(cmd.str().c_str(), "r");
     if (!pipe) {
         res.error = "Failed to spawn libinfer CLI process.";
@@ -301,7 +313,8 @@ InferResult LibInferEngine::generateSync(const std::string& systemPrompt, const 
     argStrs.push_back("-c"); argStrs.push_back(std::to_string(activeCfg_.contextLength));
     argStrs.push_back("-n"); argStrs.push_back(std::to_string(effMaxTokens));
     argStrs.push_back("-ngl"); argStrs.push_back(std::to_string(activeCfg_.gpuLayers));
-    argStrs.push_back("--temp"); argStrs.push_back(std::to_string(activeCfg_.temperature));
+    argStrs.push_back("--temp"); argStrs.push_back(std::to_string(effTemp));
+    (void)seedOverride;
     std::vector<char*> argv;
     argv.reserve(argStrs.size() + 1);
     for (auto& s : argStrs) argv.push_back(s.data());

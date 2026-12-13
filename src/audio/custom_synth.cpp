@@ -29,8 +29,15 @@ void CustomSynth::setChannelProgram(uint8_t ch, uint8_t program) {
     chHasOverride_[ch & 0x0F] = false;
 }
 void CustomSynth::setChannelPresetOverride(uint8_t ch, const CustomSynthPreset& preset) {
-    chOverride_[ch & 0x0F] = preset;
-    chHasOverride_[ch & 0x0F] = true;
+    ch &= 0x0F;
+    chOverride_[ch] = preset;
+    chHasOverride_[ch] = true;
+    // Live-update any active voices on this channel so slider edits & AI instrument changes morph immediately!
+    for (auto& v : voices_) {
+        if (v.active && v.channel == ch) {
+            v.preset = preset;
+        }
+    }
 }
 void CustomSynth::clearChannelOverride(uint8_t ch) { chHasOverride_[ch & 0x0F] = false; }
 void CustomSynth::setChannelVolume(uint8_t ch, float vol) { chVol_[ch & 0x0F] = std::clamp(vol, 0.0f, 1.5f); }
@@ -183,17 +190,19 @@ void CustomSynth::renderAdditive(float* outL, float* outR, int frames) {
             double s2 = evalOsc(pr.osc2Wave, v.ph2, d2, v.rng);
             double raw = s1 * (1.0 - pr.osc2Mix) + s2 * pr.osc2Mix;
 
-            // Unconditionally stable 2-pole cascaded TPT (Zero-Delay-Feedback) warm analog filter
+            // Unconditionally stable 2-pole cascaded TPT (Zero-Delay-Feedback) warm analog filter + resonance
             double cutoff = pr.filterCutoffHz * (1.0 + pr.filterEnvAmount * v.env * 1.1 +
                                                  pr.lfoFilterDepth * lfo * 0.25);
             cutoff = std::clamp(cutoff, 80.0, sampleRate_ * 0.40);
             double g = std::tan(3.14159265358979 * cutoff / sampleRate_);
             double G = g / (1.0 + g);
+            double resFb = std::clamp<double>(pr.filterResonance, 0.0, 0.88) * 1.75;
+            double resIn = std::clamp(raw - resFb * (v.svfLow - v.svfBand), -4.0, 4.0);
             // Stage 1 one-pole TPT
-            double v1 = (raw - v.svfLow) * G;
+            double v1 = (resIn - v.svfLow) * G;
             double lp1 = v1 + v.svfLow;
             v.svfLow = lp1 + v1;
-            // Stage 2 one-pole TPT (clean 12 dB/oct warmth, zero harsh ringing!)
+            // Stage 2 one-pole TPT (clean 12 dB/oct warmth with musical resonance peak)
             double v2 = (lp1 - v.svfBand) * G;
             double lp2 = v2 + v.svfBand;
             v.svfBand = lp2 + v2;

@@ -1,5 +1,6 @@
 #pragma once
 #include "midi/midi_types.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -98,6 +99,16 @@ public:
     }
     int lastPlayedPitch() const { return lastPlayedPitch_.load(std::memory_order_relaxed); }
 
+    // Per-channel & drum-kit live telemetry for real-time UI instrument animations (zero allocation, lock-free)
+    int channelActiveNotes(uint8_t ch) const { return chActiveCounts_[ch & 0x0F].load(std::memory_order_relaxed); }
+    int channelLastPitch(uint8_t ch) const { return chLastPitch_[ch & 0x0F].load(std::memory_order_relaxed); }
+    int channelLastVelocity(uint8_t ch) const { return chLastVel_[ch & 0x0F].load(std::memory_order_relaxed); }
+    uint32_t channelTriggerCount(uint8_t ch) const { return chTriggerCount_[ch & 0x0F].load(std::memory_order_relaxed); }
+    uint32_t drumPieceTriggerCount(int pieceIdx) const {
+        // pieceIdx: 0=Kick, 1=Snare, 2=HiHat, 3=Crash/Ride, 4=Toms
+        return (pieceIdx >= 0 && pieceIdx < 5) ? drumTriggers_[pieceIdx].load(std::memory_order_relaxed) : 0u;
+    }
+
 private:
     SnapshotTripleBuffer snapshots_;
     size_t cursor_ = 0;
@@ -116,6 +127,11 @@ private:
     std::atomic<double> durationSec_{0.0};
     std::array<std::atomic<int>, 128> activeNoteCounts_{};
     std::atomic<int> lastPlayedPitch_{-1};
+    std::array<std::atomic<int>, 16> chActiveCounts_{};
+    std::array<std::atomic<int>, 16> chLastPitch_{};
+    std::array<std::atomic<int>, 16> chLastVel_{};
+    std::array<std::atomic<uint32_t>, 16> chTriggerCount_{};
+    std::array<std::atomic<uint32_t>, 5> drumTriggers_{};
 };
 
 } // namespace studio

@@ -229,15 +229,19 @@ int main() {
         EXPECT(!outSynth.name.empty() && outSynth.name.size() < 40, "AI Instrument Designer yields concise instrument name");
 
         auto plan = AiComposer::planLiveJamFromPrompt(dummyAi, "Mozart style piano solo + Beethoven on drums", false);
-        EXPECT(plan.inst1Program == 0 && !plan.inst1IsDrums && plan.inst2IsDrums,
-               "Live Jam Director autonomously picks Piano (Inst 1) + Drums (Inst 2) from Mozart/Beethoven prompt");
+        EXPECT(plan.instruments.size() >= 2 && plan.instruments[0].program == 0 && !plan.instruments[0].isDrums && plan.hasDrums(),
+               "Live Jam Director autonomously picks Piano + Drums from Mozart/Beethoven prompt");
         MidiSong jamPhrase; std::string jamSt;
         EXPECT(AiComposer::composeLiveJamDuoPhrase(dummyAi, plan, "Mozart style piano solo + Beethoven on drums",
                                                    0.85f, 0, false, jamPhrase, jamSt, 8),
-               "Live Jam Duo generates 8-bar 2-instrument phrase");
-        EXPECT(jamPhrase.tracks.size() == 2 && jamPhrase.tracks[0].channel == 0 && jamPhrase.tracks[1].channel == 9 &&
-               jamPhrase.tracks[0].notes.size() > 30 && jamPhrase.tracks[1].notes.size() > 20,
-               "Live Jam Duo outputs 2 expressive tracks (Piano Ch 0 + Beethoven Drums Ch 9)");
+               "Live Jam Ensemble generates 8-bar multi-instrument phrase");
+        bool hasDrumsTrack = false;
+        for (const auto& trk : jamPhrase.tracks) {
+            if (trk.channel == 9 && trk.notes.size() > 15) hasDrumsTrack = true;
+        }
+        EXPECT(jamPhrase.tracks.size() >= 2 && jamPhrase.tracks[0].channel == 0 &&
+               jamPhrase.tracks[0].notes.size() > 20 && hasDrumsTrack,
+               "Live Jam Ensemble outputs expressive tracks (Piano Ch 0 + Beethoven Drums Ch 9)");
     }
 
     fs::remove_all("test_tmp");

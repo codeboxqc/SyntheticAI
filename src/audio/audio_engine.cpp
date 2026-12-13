@@ -2,6 +2,7 @@
 #include "audio/audio_engine.hpp"
 #include "midi/midi_file.hpp"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -230,6 +231,8 @@ void AudioEngine::sendPanic() {
     cmdQueue_.push(c);
 }
 void AudioEngine::clearChannelOverride(uint8_t ch) {
+    pendingOplDirtyMask_.fetch_and(static_cast<uint16_t>(~(1u << (ch & 0x0F))), std::memory_order_acq_rel);
+    pendingCustomDirtyMask_.fetch_and(static_cast<uint16_t>(~(1u << (ch & 0x0F))), std::memory_order_acq_rel);
     AudioCommand c; c.kind = AudioCommand::Kind::ClearOverride;
     c.channel = ch & 0x0F;
     cmdQueue_.push(c);
@@ -239,6 +242,7 @@ void AudioEngine::previewOplPatch(uint8_t ch, const OplPatch& patch) {
         std::lock_guard<std::mutex> lk(overrideMtx_);
         pendingOplOverrides_[ch & 0x0F] = patch;
     }
+    pendingOplDirtyMask_.fetch_or(static_cast<uint16_t>(1u << (ch & 0x0F)), std::memory_order_release);
     AudioCommand c; c.kind = AudioCommand::Kind::SetOplOverride;
     c.engine = SynthEngineType::AdLibOPL; c.channel = ch & 0x0F;
     cmdQueue_.push(c);
@@ -248,6 +252,7 @@ void AudioEngine::previewCustomPreset(uint8_t ch, const CustomSynthPreset& prese
         std::lock_guard<std::mutex> lk(overrideMtx_);
         pendingCustomOverrides_[ch & 0x0F] = preset;
     }
+    pendingCustomDirtyMask_.fetch_or(static_cast<uint16_t>(1u << (ch & 0x0F)), std::memory_order_release);
     AudioCommand c; c.kind = AudioCommand::Kind::SetCustomOverride;
     c.engine = SynthEngineType::CustomSynth; c.channel = ch & 0x0F;
     cmdQueue_.push(c);
@@ -324,6 +329,20 @@ void AudioEngine::renderMetronome(float* L, float* R, int frames) {
 
 void AudioEngine::processAudioBlock(int frames) {
     auto t0 = std::chrono::steady_clock::now();
+
+    // 0. Flush any pending OPL / CustomSynth overrides that arrived or couldn't lock on the previous block
+    if (pendingCustomDirtyMask_.load(std::memory_order_acquire) != 0 ||
+        pendingOplDirtyMask_.load(std::memory_order_acquire) != 0) {
+        std::unique_lock<std::mutex> lk(overrideMtx_, std::try_to_lock);
+        if (lk.owns_lock()) {
+            uint16_t cmask = pendingCustomDirtyMask_.exchange(0, std::memory_order_acq_rel);
+            uint16_t omask = pendingOplDirtyMask_.exchange(0, std::memory_order_acq_rel);
+            for (uint8_t ch = 0; ch < 16; ++ch) {
+                if (cmask & (1u << ch)) custom_.setChannelPresetOverride(ch, pendingCustomOverrides_[ch]);
+                if (omask & (1u << ch)) opl_.setChannelPatchOverride(ch, pendingOplOverrides_[ch]);
+            }
+        }
+    }
 
     // 1. Drain live lock-free UI command queue
     AudioCommand cmd;

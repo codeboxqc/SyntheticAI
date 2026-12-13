@@ -72,6 +72,7 @@ void MidiSequencer::advanceAudio(double dtSec, const DispatchFn& dispatch,
 
     auto resetActiveCounts = [&]() {
         for (auto& c : activeNoteCounts_) c.store(0, std::memory_order_relaxed);
+        for (auto& c : chActiveCounts_) c.store(0, std::memory_order_relaxed);
     };
 
     auto repositionCursor = [&](double tSec) {
@@ -109,9 +110,25 @@ void MidiSequencer::advanceAudio(double dtSec, const DispatchFn& dispatch,
         if (ev.type == ScheduledEvent::Type::NoteOn && ev.d1 < 128) {
             activeNoteCounts_[ev.d1].fetch_add(1, std::memory_order_relaxed);
             lastPlayedPitch_.store(ev.d1, std::memory_order_relaxed);
+            uint8_t ch = ev.channel & 0x0F;
+            chActiveCounts_[ch].fetch_add(1, std::memory_order_relaxed);
+            chLastPitch_[ch].store(ev.d1, std::memory_order_relaxed);
+            chLastVel_[ch].store(ev.d2, std::memory_order_relaxed);
+            chTriggerCount_[ch].fetch_add(1, std::memory_order_relaxed);
+            if (ch == 9) {
+                int piece = 4; // Toms/Perc
+                if (ev.d1 == 35 || ev.d1 == 36) piece = 0; // Kick
+                else if (ev.d1 == 37 || ev.d1 == 38 || ev.d1 == 39 || ev.d1 == 40) piece = 1; // Snare
+                else if (ev.d1 == 42 || ev.d1 == 44 || ev.d1 == 46) piece = 2; // Hi-hat
+                else if (ev.d1 == 49 || ev.d1 == 51 || ev.d1 == 52 || ev.d1 == 55 || ev.d1 == 57 || ev.d1 == 59) piece = 3; // Crash/Ride
+                drumTriggers_[piece].fetch_add(1, std::memory_order_relaxed);
+            }
         } else if (ev.type == ScheduledEvent::Type::NoteOff && ev.d1 < 128) {
             int cur = activeNoteCounts_[ev.d1].load(std::memory_order_relaxed);
             if (cur > 0) activeNoteCounts_[ev.d1].fetch_sub(1, std::memory_order_relaxed);
+            uint8_t ch = ev.channel & 0x0F;
+            int chCur = chActiveCounts_[ch].load(std::memory_order_relaxed);
+            if (chCur > 0) chActiveCounts_[ch].fetch_sub(1, std::memory_order_relaxed);
         }
         playheadTick_.store(ev.tick, std::memory_order_release);
     }

@@ -3,6 +3,7 @@
 #include "platform/hardware_info.hpp"
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -26,6 +27,8 @@ struct RecommendedModelSpec {
     uint32_t defaultContext = 4096;
     std::string tierLabel;
     std::string notes;
+    bool isDefaultStartupModel = false;
+    bool isPowerfulUpgrade = false;
 };
 
 struct ManagedModelEntry {
@@ -53,6 +56,7 @@ public:
 
     std::vector<ManagedModelEntry> localModels() const;
     int findLocalIndexByFileName(const std::string& fileName) const;
+    int findPreferredDefaultLocalIndex() const;
     int selectedModelIndex() const { return selectedIdx_; }
     void selectModelIndex(int idx);
     void markModelLoaded(const std::string& path, bool loaded, bool verified = false, double tps = 0.0);
@@ -62,8 +66,12 @@ public:
     void setHuggingFaceToken(const std::string& token);
     std::string huggingFaceToken() const;
 
-    // Permission-gated asynchronous downloader (catalog + custom URL) with Range resume
+    // Asynchronous downloader + sequential queue for the 3 default startup models
     bool startDownload(const RecommendedModelSpec& spec, std::string& errorMsg);
+    bool enqueueDownload(const RecommendedModelSpec& spec, std::string& errorMsg);
+    int queueMissingDefaultModels();
+    size_t queuedDownloadCount() const;
+    std::string popLastCompletedModelPath();
     bool startCustomUrlDownload(const std::string& rawUrl, const std::string& customFileName, std::string& errorMsg);
     void cancelDownload();
     bool hasPartialDownload(const std::string& fileName, uint64_t* outBytes = nullptr) const;
@@ -79,6 +87,8 @@ public:
 
 private:
     void appendDownloadLog(const std::string& line);
+    void launchWorkerIfIdleLocked();
+    bool performSingleDownload(const RecommendedModelSpec& cleanSpec);
 
     std::string modelsDir_ = "models";
     std::vector<std::string> extraSearchDirs_;
@@ -101,6 +111,8 @@ private:
     std::atomic<uint64_t> downloadTotalBytes_{0};
     std::atomic<double> downloadSpeedMBps_{0.0};
     mutable std::mutex dlMtx_;
+    std::deque<RecommendedModelSpec> dlQueue_;
+    std::string lastCompletedPath_;
     std::string dlStatus_ = "Idle";
     std::string hfToken_;
     std::vector<std::string> dlLogs_;

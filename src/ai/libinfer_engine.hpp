@@ -1,6 +1,7 @@
 #pragma once
 #include "models/gguf_inspector.hpp"
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -55,7 +56,9 @@ public:
     InferResult generateSync(const std::string& systemPrompt, const std::string& userPrompt,
                              const std::function<void(const std::string&)>& onToken = nullptr,
                              bool enforceJsonGrammar = false,
-                             int maxTokensOverride = -1);
+                             int maxTokensOverride = -1,
+                             float temperatureOverride = -1.0f,
+                             uint32_t seedOverride = 0);
 
     // Asynchronous generation for UI responsiveness
     bool generateAsync(const std::string& systemPrompt, const std::string& userPrompt,

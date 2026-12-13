@@ -1,9 +1,18 @@
 cmake_minimum_required(VERSION 3.20)
-project(SDL3_AI_MIDI_Studio VERSION 1.0.0 LANGUAGES C CXX)
+project(SDL3_AI_MIDI_Studio VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Portable RPATH so executables always find libinfer/libllama/libggml in their own <exeDir> folder
+if(APPLE)
+    set(CMAKE_BUILD_RPATH "@executable_path;@loader_path")
+    set(CMAKE_INSTALL_RPATH "@executable_path;@loader_path")
+elseif(UNIX)
+    set(CMAKE_BUILD_RPATH "$ORIGIN")
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+endif()
 
 option(STUDIO_ENABLE_FLUIDSYNTH "Link FluidSynth SoundFont2 synthesizer if found" ON)
 option(STUDIO_ENABLE_LIBINFER   "Link codeboxqc/libinfer C ABI directly if present" ON)
@@ -65,21 +74,75 @@ set(STUDIO_EXTRA_INCLUDES "")
 set(STUDIO_EXTRA_DEFS "")
 
 if(STUDIO_ENABLE_FLUIDSYNTH)
+    set(_fluidsynth_resolved FALSE)
+
+    # On macOS Homebrew, fluidsynth.pc lists keg-only formulas (e.g. 'readline') in Requires.private.
+    # Without their pkgconfig dirs, pkgconf --modversion succeeds (FLUIDSYNTH_FOUND=1)
+    # while pkgconf --libs fails silently, leaving PkgConfig::FLUIDSYNTH empty.
+    set(_studio_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+    if(APPLE)
+        foreach(_hb_prefix "/opt/homebrew" "/usr/local")
+            foreach(_keg readline ncurses libffi gettext openssl@3 fluid-synth)
+                if(EXISTS "${_hb_prefix}/opt/${_keg}/lib/pkgconfig")
+                    list(APPEND CMAKE_PREFIX_PATH "${_hb_prefix}/opt/${_keg}")
+                endif()
+            endforeach()
+            if(EXISTS "${_hb_prefix}/lib/pkgconfig")
+                list(APPEND CMAKE_PREFIX_PATH "${_hb_prefix}")
+            endif()
+        endforeach()
+    endif()
+
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(FLUIDSYNTH QUIET IMPORTED_TARGET fluidsynth)
-        if(FLUIDSYNTH_FOUND)
+        if(FLUIDSYNTH_FOUND AND FLUIDSYNTH_LINK_LIBRARIES)
             list(APPEND STUDIO_EXTRA_LIBS PkgConfig::FLUIDSYNTH)
             list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
-            message(STATUS "FluidSynth found via pkg-config (PkgConfig::FLUIDSYNTH).")
+            set(_fluidsynth_resolved TRUE)
+            message(STATUS "FluidSynth found via pkg-config (PkgConfig::FLUIDSYNTH): ${FLUIDSYNTH_LINK_LIBRARIES}")
+        elseif(FLUIDSYNTH_FOUND)
+            message(STATUS "pkg-config found fluidsynth metadata without link libraries; falling back to CMake config / find_library.")
         endif()
     endif()
-    if(NOT FLUIDSYNTH_FOUND)
-        find_package(FluidSynth QUIET)
-        if(FluidSynth_FOUND)
+
+    if(NOT _fluidsynth_resolved)
+        find_package(FluidSynth CONFIG QUIET)
+        if(FluidSynth_FOUND AND TARGET FluidSynth::libfluidsynth)
             list(APPEND STUDIO_EXTRA_LIBS FluidSynth::libfluidsynth)
             list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
-            message(STATUS "FluidSynth found via CMake config.")
+            set(_fluidsynth_resolved TRUE)
+            message(STATUS "FluidSynth found via CMake config (FluidSynth::libfluidsynth).")
+        endif()
+    endif()
+
+    set(CMAKE_PREFIX_PATH "${_studio_saved_prefix_path}")
+
+    if(NOT _fluidsynth_resolved)
+        find_path(FLUIDSYNTH_FALLBACK_INCLUDE_DIR
+            NAMES fluidsynth.h
+            HINTS
+                ${FLUIDSYNTH_INCLUDEDIR}
+                /opt/homebrew/opt/fluid-synth/include
+                /opt/homebrew/include
+                /usr/local/opt/fluid-synth/include
+                /usr/local/include
+        )
+        find_library(FLUIDSYNTH_FALLBACK_LIBRARY
+            NAMES fluidsynth libfluidsynth
+            HINTS
+                ${FLUIDSYNTH_LIBDIR}
+                /opt/homebrew/opt/fluid-synth/lib
+                /opt/homebrew/lib
+                /usr/local/opt/fluid-synth/lib
+                /usr/local/lib
+        )
+        if(FLUIDSYNTH_FALLBACK_INCLUDE_DIR AND FLUIDSYNTH_FALLBACK_LIBRARY)
+            list(APPEND STUDIO_EXTRA_LIBS "${FLUIDSYNTH_FALLBACK_LIBRARY}")
+            list(APPEND STUDIO_EXTRA_INCLUDES "${FLUIDSYNTH_FALLBACK_INCLUDE_DIR}")
+            list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_FLUIDSYNTH=1)
+            set(_fluidsynth_resolved TRUE)
+            message(STATUS "FluidSynth found via find_library: ${FLUIDSYNTH_FALLBACK_LIBRARY}")
         endif()
     endif()
 endif()
@@ -102,8 +165,8 @@ if(STUDIO_ENABLE_LIBINFER)
     # 6a. Prebuilt codeboxqc/libinfer release (latest infer.h + infer.dll/.so/.dylib + cuda/ + vulkan/ + multi-ISA CPU)
     if(STUDIO_FETCH_LIBINFER_PREBUILT AND NOT LIBINFER_ROOT)
         set(_pre_dir "${CMAKE_BINARY_DIR}/_deps/libinfer-prebuilt")
-        string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _proc_lower)
-        if(_proc_lower MATCHES "arm64|aarch64")
+        string(TOLOWER "${CMAKE_GENERATOR_PLATFORM};${CMAKE_VS_PLATFORM_NAME};${CMAKE_SYSTEM_PROCESSOR}" _arch_probe)
+        if(_arch_probe MATCHES "arm64|aarch64")
             set(_arch_tag "arm64")
         else()
             set(_arch_tag "x64")
@@ -148,16 +211,35 @@ if(STUDIO_ENABLE_LIBINFER)
         endif()
     endif()
 
-    # 6b. Local prebuilt LIBINFER_ROOT
-    if(NOT _libinfer_resolved AND LIBINFER_ROOT AND EXISTS "${LIBINFER_ROOT}/infer.h")
+    # 6b. Local prebuilt LIBINFER_ROOT (or prebuilt third_party/libinfer/build)
+    set(_local_libinfer_root "${LIBINFER_ROOT}")
+    if(NOT _local_libinfer_root AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/libinfer/include/infer.h")
+        set(_local_libinfer_root "${CMAKE_SOURCE_DIR}/third_party/libinfer")
+    endif()
+    if(NOT _libinfer_resolved AND _local_libinfer_root AND
+       (EXISTS "${_local_libinfer_root}/infer.h" OR EXISTS "${_local_libinfer_root}/include/infer.h"))
         find_library(LIBINFER_LIB NAMES infer libinfer
-            PATHS "${LIBINFER_ROOT}" "${LIBINFER_ROOT}/lib" "${LIBINFER_ROOT}/build" "${LIBINFER_ROOT}/build/Release"
+            PATHS
+                "${_local_libinfer_root}"
+                "${_local_libinfer_root}/lib"
+                "${_local_libinfer_root}/build"
+                "${_local_libinfer_root}/build/Release"
+                "${_local_libinfer_root}/build/lib"
+                "${_local_libinfer_root}/build/lib/Release"
             NO_DEFAULT_PATH)
         if(LIBINFER_LIB)
             list(APPEND STUDIO_EXTRA_LIBS "${LIBINFER_LIB}")
-            list(APPEND STUDIO_EXTRA_INCLUDES "${LIBINFER_ROOT}")
+            if(EXISTS "${_local_libinfer_root}/include/infer.h")
+                list(APPEND STUDIO_EXTRA_INCLUDES "${_local_libinfer_root}/include")
+            else()
+                list(APPEND STUDIO_EXTRA_INCLUDES "${_local_libinfer_root}")
+            endif()
             list(APPEND STUDIO_EXTRA_DEFS STUDIO_HAS_LIBINFER_DIRECT=1)
-            set(STUDIO_LIBINFER_PREBUILT_DIR "${LIBINFER_ROOT}")
+            get_filename_component(_libinfer_lib_dir "${LIBINFER_LIB}" DIRECTORY)
+            set(STUDIO_LIBINFER_PREBUILT_DIR "${_libinfer_lib_dir}")
+            if(UNIX AND NOT APPLE)
+                list(APPEND CMAKE_BUILD_RPATH "${_libinfer_lib_dir}" "${_libinfer_lib_dir}/bin")
+            endif()
             set(_libinfer_resolved TRUE)
             message(STATUS "Using prebuilt libinfer at: ${LIBINFER_LIB}")
         endif()
@@ -256,11 +338,19 @@ add_executable(SDL3_AI_MIDI_Studio
 )
 target_link_libraries(SDL3_AI_MIDI_Studio PRIVATE studio_core imgui_sdl3)
 
-# Ensure runtime directories exist in build directory
+# Ensure portable <exeDir>/{config,exports,instruments,projects,sounds,models} exist & receive starter files
 foreach(dir assets models sounds instruments projects exports config)
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/${dir}")
 endforeach()
-configure_file(config/studio_config.json "${CMAKE_BINARY_DIR}/config/studio_config.json" COPYONLY)
+if(EXISTS "${CMAKE_SOURCE_DIR}/config/studio_config.json")
+    configure_file(config/studio_config.json "${CMAKE_BINARY_DIR}/config/studio_config.json" COPYONLY)
+endif()
+add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        -DSRC=${CMAKE_SOURCE_DIR}
+        -DDST=$<TARGET_FILE_DIR:SDL3_AI_MIDI_Studio>
+        -P "${CMAKE_SOURCE_DIR}/cmake/sync_portable_dirs.cmake"
+)
 
 if(STUDIO_LIBINFER_PREBUILT_DIR)
     add_custom_command(TARGET SDL3_AI_MIDI_Studio POST_BUILD
@@ -329,14 +419,14 @@ elseif(APPLE)
 endif()
 
 # Automated Test Suite
-if(STUDIO_BUILD_TESTS)
+if(STUDIO_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/tests/test_studio.cpp")
     enable_testing()
     add_executable(studio_tests tests/test_studio.cpp)
     target_link_libraries(studio_tests PRIVATE studio_core)
     if(UNIX AND NOT APPLE)
         set_target_properties(studio_tests PROPERTIES BUILD_RPATH "$ORIGIN")
     elseif(APPLE)
-        set_target_properties(studio_tests PROPERTIES BUILD_RPATH "@loader_path")
+        set_target_properties(studio_tests PROPERTIES BUILD_RPATH "@executable_path;@loader_path")
     endif()
     add_test(NAME StudioAutomatedSuite COMMAND studio_tests)
 endif()

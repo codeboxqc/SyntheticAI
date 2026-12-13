@@ -1,5 +1,6 @@
 
 #include "platform/hardware_info.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -21,26 +22,20 @@
 
 namespace studio {
 
+#if !defined(_WIN32) && !defined(__APPLE__)
 namespace {
 std::string runCommandOneLine(const char* cmd) {
-#ifdef _WIN32
-    FILE* pipe = _popen(cmd, "r");
-#else
     FILE* pipe = popen(cmd, "r");
-#endif
     if (!pipe) return {};
     char buf[512]{};
     std::string res;
     if (std::fgets(buf, sizeof(buf), pipe)) res = buf;
-#ifdef _WIN32
-    _pclose(pipe);
-#else
     pclose(pipe);
-#endif
     while (!res.empty() && (res.back() == '\n' || res.back() == '\r' || res.back() == ' ')) res.pop_back();
     return res;
 }
 } // namespace
+#endif
 
 HardwareInfo detectHardwareInfo(const std::string& storagePath) {
     HardwareInfo hw;

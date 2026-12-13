@@ -10,6 +10,7 @@
 #include "training/note_trainer.hpp"
 #include "ui/piano_roll_editor.hpp"
 #include "ui/studio_theme.hpp"
+#include <array>
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -55,17 +56,18 @@ private:
                          std::function<std::function<void(AudioEngine&, ModelManager&, StudioProject&)>()> workFn);
     void pumpCompletedAiJob(AudioEngine& audio, ModelManager& models, StudioProject& project);
     void renderHome(AudioEngine& audio, ModelManager& models, VirtualPiano& piano, StudioProject& proj);
-    void renderAiComposer(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
+    void renderAiComposer(AudioEngine& audio, LibInferEngine& ai, VirtualPiano& piano, StudioProject& proj);
     void renderMidiPlayer(AudioEngine& audio, StudioProject& proj);
     void renderVirtualPianoSection(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& proj, double nowSec);
     void renderNoteTraining(AudioEngine& audio, NoteByNoteTrainer& trainer, VirtualPiano& piano, StudioProject& proj, double nowSec);
     void renderMidiEditor(AudioEngine& audio, StudioProject& proj);
     void renderInstrumentLibrary(AudioEngine& audio, VirtualPiano& piano, StudioProject& proj);
     void renderAiInstrumentLab(AudioEngine& audio, LibInferEngine& ai, VirtualPiano& piano, StudioProject& proj);
-    void renderAiMidiAnalyzer(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
+    void renderAiMidiAnalyzer(AudioEngine& audio, LibInferEngine& ai, VirtualPiano& piano, StudioProject& proj);
     void renderModelManager(ModelManager& models, LibInferEngine& ai);
     void renderAudioSettings(AudioEngine& audio, StudioProject& proj);
-    void renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
+    void renderLiveAiJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj, double nowSec);
+    void renderLiveJamInstrumentAnimations(AudioEngine& audio, const MidiSong& song, double nowSec);
     void renderMidiHardware(AudioEngine& audio, MidiHardwareIO& midiHw, VirtualPiano& piano);
     void pumpLiveJam(AudioEngine& audio, LibInferEngine& ai, StudioProject& proj);
     void renderVisualizerWidget(const AudioTelemetry& telem, float height);
@@ -105,11 +107,14 @@ private:
     char sf2PathBuf_[512] = "sounds/FluidR3_GM.sf2";
     char projPathBuf_[512] = "projects/my_song.aimidi.json";
     char comparePathBuf_[512] = "";
-    char composerPromptBuf_[1024] = "Create an emotional anime piano soundtrack with soaring strings and gentle bass.";
+    char composerPromptBuf_[1024] = "Create an emotional anime piano";
     char chatInputBuf_[512] = "What instruments and chords are used in this song?";
+    char analyzerContPromptBuf_[512] = "";
+    bool analyzerRandomInst_ = true;
     char instPromptBuf_[512] = "Create a warm vintage electric piano with dreamy chorus bell shimmer.";
 
     CompositionRequest compReq_{};
+    bool hasLastAutoPlan_ = false;
     MidiAnalysisReport lastAnalysis_{};
     bool hasAnalysis_ = false;
     std::vector<std::pair<std::string, std::string>> chatHistory_;
@@ -120,8 +125,8 @@ private:
     OplPatch labOpl_{};
     CustomSynthPreset labSynth_{};
     int libSelectedProgram_ = 0;
-    int libEngineFilter_ = 0; // 0=All, 1=FluidSynth/SF2, 2=AdLib OPL3, 3=Custom Synth
-    int libSelectedKind_ = 0; // 0=GM Fluid, 1=GM OPL, 2=GM Custom, 3=User Custom, 4=User OPL, 5=SF2 Preset
+    int libEngineFilter_ = 0;
+    int libSelectedKind_ = 0;
     int libSelectedIndex_ = 0;
     char libSearchBuf_[128] = "";
     std::string pianoActiveInstrumentLabel_ = "Acoustic Grand Piano";
@@ -154,20 +159,27 @@ private:
     int audioSrIdx_ = 1; // 48000
     int audioBufIdx_ = 2; // 512
 
-    // Menu 12: Live AI Jam continuous performance state (AI chooses style, BPM, key, scale & 2 instruments from prompt!)
+    // Menu 12: Live AI Jam multi-instrument continuous performance + MIDI save + animations
     bool liveJamActive_ = false;
     bool liveJamUseLlm_ = true;
     bool liveJamFetchingNext_ = false;
     bool liveJamHasNext_ = false;
+    int liveJamEngineMode_ = 0; // 0=Auto Hybrid (SF2+AdLib+Synth), 1=FluidSynth, 2=AdLib OPL3, 3=Custom Synth
     uint32_t liveJamPhraseIdx_ = 0;
     float liveJamComplexity_ = 0.78f;
-    char liveJamPromptBuf_[1024] = "Mozart style piano solo + Beethoven on drums";
+    char liveJamPromptBuf_[1024] = "Play Hotel California style rock ballad";
+    char liveJamSavePathBuf_[512] = "exports/live_jam_session.mid";
     LiveJamPlan liveJamPlan_{};
-    CompositionRequest liveJamReq_{};
     std::mutex liveJamMtx_;
     MidiSong liveJamNextPhrase_{};
     std::string liveJamNextStatus_;
     std::thread liveJamThread_;
+
+    // Smooth decay timers for Live Jam 5-instrument animations
+    std::array<uint32_t, 16> prevChanTriggers_{};
+    std::array<double, 16> chanLastHitTime_{};
+    std::array<uint32_t, 5> prevDrumTriggers_{};
+    std::array<double, 5> drumLastHitTime_{};
 
     // Menu 13: Hardware MIDI IN/OUT selection state
     int midiInSelectedIdx_ = 0;

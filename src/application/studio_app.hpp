@@ -1,4 +1,3 @@
-
 #pragma once
 #include "ai/libinfer_engine.hpp"
 #include "audio/audio_engine.hpp"
@@ -10,6 +9,10 @@
 #include "training/note_trainer.hpp"
 #include "ui/studio_ui.hpp"
 #include <SDL3/SDL.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
 
 namespace studio {
 
@@ -21,6 +24,10 @@ public:
 
 private:
     void createStarterDemoSong();
+    void renderStartupLoadingOverlay(double nowSec, const std::string& headline,
+                                     const std::string& subline, float progress01,
+                                     bool allowSkipButton);
+    void presentSplashStep(const std::string& stageMsg, float progress01);
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
@@ -28,7 +35,16 @@ private:
     bool running_ = false;
     bool isShutDown_ = false;
     double lastAutosaveSec_ = 0.0;
+    double appStartSec_ = 0.0;
     StudioPaths paths_{};
+
+    // Asynchronous AI model memory loader state (prevents black screen on startup!)
+    std::thread startupLoaderThread_;
+    std::atomic<bool> startupLoaderRunning_{false};
+    std::atomic<bool> startupOverlayActive_{true};
+    std::mutex startupMtx_;
+    std::string startupModelName_;
+    std::string startupStageText_ = "Initializing Studio Engine...";
 
     AudioEngine audio_;
     MidiHardwareIO midiHw_;

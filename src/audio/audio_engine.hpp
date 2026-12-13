@@ -6,6 +6,7 @@
 #include "instruments/instrument_bank.hpp"
 #include "midi/midi_sequencer.hpp"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -138,10 +139,12 @@ private:
     SpscQueue<AudioCommand, 512> midiOutMirrorQueue_;
     std::atomic<bool> mirrorMidiOut_{false};
 
-    // Separate staging buffers for non-POD preset overrides (accessed only when Set*Override command fires)
+    // Separate staging buffers for non-POD preset overrides (applied reliably via atomic dirty masks)
     std::mutex overrideMtx_;
     std::array<OplPatch, 16> pendingOplOverrides_{};
     std::array<CustomSynthPreset, 16> pendingCustomOverrides_{};
+    std::atomic<uint16_t> pendingOplDirtyMask_{0};
+    std::atomic<uint16_t> pendingCustomDirtyMask_{0};
 
     // Preallocated scratch buffers (zero allocation inside audio callback)
     std::vector<float> bufL_, bufR_, fluidL_, fluidR_, interleaved_;
