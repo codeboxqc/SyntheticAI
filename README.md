@@ -30,8 +30,7 @@
 
 
 
-[screenshot_009.bmp](https://github.com/user-attachments/files/36291525/screenshot_009.bmp)
-[screenshot_003.bmp](https://github.com/user-attachments/files/36291524/screenshot_003.bmp)
+ <img width="1920" height="1080" alt="screenshot_003" src="https://github.com/user-attachments/assets/9c5bf9ea-4c59-43d3-8b2b-9f799293463c" />
 
 
 ## 🛠️ Cross-Platform Build
