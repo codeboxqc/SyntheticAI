@@ -330,7 +330,7 @@ else()
 endif()
 
 # Main GUI Application
-add_executable(SDL3_AI_MIDI_Studio
+set(STUDIO_APP_SOURCES
     src/main/main.cpp
     src/application/studio_app.cpp
     src/piano/virtual_piano.cpp
@@ -338,6 +338,10 @@ add_executable(SDL3_AI_MIDI_Studio
     src/ui/piano_roll_editor.cpp
     src/ui/studio_ui.cpp
 )
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/syth.ico")
+    list(APPEND STUDIO_APP_SOURCES cmake/app_icon.rc)
+endif()
+add_executable(SDL3_AI_MIDI_Studio ${STUDIO_APP_SOURCES})
 target_link_libraries(SDL3_AI_MIDI_Studio PRIVATE studio_core imgui_sdl3)
 
 # Ensure portable <exeDir>/{config,exports,instruments,projects,sounds,models} exist & receive starter files
